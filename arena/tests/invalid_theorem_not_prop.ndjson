@@ -1,0 +1,6 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"badThm"}}
+{"il":1,"succ":0}
+{"ie":1,"sort":0}
+{"ie":2,"sort":1}
+{"thm":{"name":1,"levelParams":[],"type":2,"value":1}}

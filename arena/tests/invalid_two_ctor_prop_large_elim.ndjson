@@ -1,0 +1,7 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"Two"}}
+{"in":2,"str":{"pre":1,"str":"a"}}
+{"in":3,"str":{"pre":1,"str":"b"}}
+{"ie":1,"sort":0}
+{"ie":2,"const":{"name":1,"us":[]}}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"isProp":false,"allowsLargeElim":true}],"ctors":[{"name":2,"type":2,"numFields":0},{"name":3,"type":2,"numFields":0}]}}

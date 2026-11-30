@@ -1,0 +1,48 @@
+name = "lean-silicon-ir"
+version = "0.1.0"
+defaultTargets = ["SiliconIR", "silicon-emit", "silicon-lower"]
+
+[[lean_lib]]
+name = "SiliconIR"
+srcDir = "lean"
+
+[[lean_exe]]
+name = "silicon-emit"
+root = "SiliconEmit"
+srcDir = "lean"
+
+[[lean_exe]]
+name = "silicon-lower"
+root = "SiliconLower"
+srcDir = "lean"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "silicon-pipeline"
+root = "SiliconPipeline"
+srcDir = "lean"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "silicon-init-bench"
+root = "SiliconInitBench"
+srcDir = "lean"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "silicon-export"
+root = "SiliconExport"
+srcDir = "lean"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "silicon-hammer-shrink"
+root = "SiliconHammerShrink"
+srcDir = "lean"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "silicon-strict-deps"
+root = "SiliconStrictDeps"
+srcDir = "lean"
+supportInterpreter = true

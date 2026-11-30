@@ -1,0 +1,11 @@
+[package]
+name = "sbir-mutants"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+sbir-format = { path = "../sbir-format" }
+sbir-core = { path = "../sbir-core" }
+sbir-inductive = { path = "../sbir-inductive" }

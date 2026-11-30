@@ -1,0 +1,4 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"t"}}
+{"ie":1,"app":{"fn":1,"arg":1}}
+{"thm":{"name":1,"levelParams":[],"type":1,"value":1}}

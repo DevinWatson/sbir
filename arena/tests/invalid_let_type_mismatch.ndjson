@@ -1,0 +1,15 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"badLet"}}
+{"il":1,"succ":0}
+{"ie":1,"sort":1}
+{"ie":2,"bvar":0}
+{"ie":3,"bvar":1}
+{"ie":4,"bvar":2}
+{"ie":5,"forallE":{"name":0,"type":2,"body":4,"binderInfo":"default"}}
+{"ie":6,"forallE":{"name":0,"type":1,"body":5,"binderInfo":"default"}}
+{"ie":7,"forallE":{"name":0,"type":1,"body":6,"binderInfo":"default"}}
+{"ie":8,"letE":{"name":0,"type":3,"value":2,"body":2}}
+{"ie":9,"lam":{"name":0,"type":2,"body":8,"binderInfo":"default"}}
+{"ie":10,"lam":{"name":0,"type":1,"body":9,"binderInfo":"default"}}
+{"ie":11,"lam":{"name":0,"type":1,"body":10,"binderInfo":"default"}}
+{"def":{"name":1,"levelParams":[],"type":7,"value":11}}

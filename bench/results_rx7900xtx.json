@@ -1,0 +1,18 @@
+{
+  "backend": "AMD_HIP",
+  "device": "AMD Radeon RX 7900 XTX",
+  "num_certs": 10000,
+  "total_bytes": 10968000,
+  "accept_count": 8500,
+  "reject_count": 500,
+  "inconclusive_count": 1000,
+  "h2d_ms": 26.448,
+  "kernel_ms": 42.796,
+  "d2h_ms": 2.735,
+  "gpu_end_to_end_ms": 71.979,
+  "gpu_certs_per_sec": 138928.8,
+  "cpu_replay_single_thread_ms": 171.181,
+  "cpu_certs_per_sec": 58417.7,
+  "speedup_gpu_vs_cpu_1t": 2.38,
+  "cpu_gpu_mismatches": 0
+}

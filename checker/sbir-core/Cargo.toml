@@ -1,0 +1,10 @@
+[package]
+name = "sbir-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sbir-format = { path = "../sbir-format", default-features = false }
+sbir-inductive = { path = "../sbir-inductive" }

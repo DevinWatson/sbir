@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "sbir-format",
+    "sbir-core",
+    "sbir-inductive",
+    "sbir-cli",
+    "sbir-mutants",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# Oldest supported toolchain: the arena Docker image builds with rust:1.85.
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+overflow-checks = true

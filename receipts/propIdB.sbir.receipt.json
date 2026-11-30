@@ -1,0 +1,70 @@
+{
+  "schema": "sbir-quorum-receipt-v2",
+  "file": "receipts/inputs/propIdB.sbir",
+  "filename": "propIdB.sbir",
+  "sbir_sha256": "9bbd5ee9e91fbefb3b5d7156b2560d3df262b7b6cb00f5f42c559d8bd3db3452",
+  "sbir_bytes": 2128,
+  "header_merkle_root": "129a4260f6333c3c766784f07263fff07bbd0508c619da0dc689d5442cb58eea",
+  "decl_digest": "600da04038e19c9508d46031da0d0b7d3a8e3dd407e23030d3128c2fa73a7ba4",
+  "verdict": 0,
+  "verdict_name": "ACCEPT",
+  "deciding_checkers": 3,
+  "deciding_families": 2,
+  "declined": [
+    "cpp_host_ref",
+    "hip_gpu",
+    "python_sbir_ref"
+  ],
+  "min_quorum": 2,
+  "hip_gpu_enabled": true,
+  "cpu_gpu_mismatches": 0,
+  "checkers": [
+    {
+      "name": "c99_micro_clang",
+      "path": "checker/sbir-c99/build/sbir_micro_clang.exe",
+      "checker_sha256": "f037365279a9b1350da790f19a7f1256716e438667d3c5ca5e4096dc15f1cb65",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    },
+    {
+      "name": "c99_micro_gcc",
+      "path": "checker/sbir-c99/build/sbir_micro_gcc.exe",
+      "checker_sha256": "1cc008fc02190b2509c6e0ab37fc1121f96a9f4f80ed967e6de11a6eb577ef55",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    },
+    {
+      "name": "cpp_host_ref",
+      "path": "checker/sbir-gpu/build/sbir_host_ref.exe",
+      "checker_sha256": "70e19d7fb7db82fec3ec8326812e8846e49085dccb59a99a9b4ef87607f41102",
+      "verdict": 2,
+      "verdict_name": "INCONCLUSIVE"
+    },
+    {
+      "name": "hip_gpu",
+      "path": "checker/sbir-gpu/build/sbir_hip_host.exe",
+      "checker_sha256": "accb51cfffb6e9ecfb372a5314a68b7a5751f81c81603a4c6cedfb9b525951f6",
+      "hsaco_path": "checker/sbir-gpu/build/sbir_gfx1100.hsaco",
+      "hsaco_sha256": "f41dc3d32b9453c13e4a0d4566955e3eb797df86d4eb61c99c9eadb98164f0a0",
+      "verdict": 2,
+      "verdict_name": "INCONCLUSIVE"
+    },
+    {
+      "name": "python_sbir_ref",
+      "path": "ref-checker/sbir_ref.py",
+      "checker_sha256": "8b5bac201c78410858807521c48302f2678fd3711b0a5ed6e60086c5ea6063ed",
+      "verdict": 2,
+      "verdict_name": "INCONCLUSIVE"
+    },
+    {
+      "name": "rust_sbir_cli",
+      "path": "checker/target/release/sbir-cli.exe",
+      "checker_sha256": "b98b2e90118a6ba09d7e25632b411b29de65ec8559728aaaaa4e712feea3e60a",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    }
+  ],
+  "note": "receipt_sha256 is an unkeyed integrity checksum, not evidence; run `sbir_quorum.py verify-receipt` to re-run the checkers on the input.",
+  "generated_utc": "2026-11-28T04:10:27Z",
+  "receipt_sha256": "2f249aeface5799bc08924ad0e1920b90ecbf6e8c283db5b7d8de90da70de9e8"
+}

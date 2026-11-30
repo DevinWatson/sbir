@@ -1,0 +1,13 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"False"}}
+{"in":2,"str":{"pre":0,"str":"mySorry"}}
+{"in":3,"str":{"pre":0,"str":"bad"}}
+{"ie":1,"sort":0}
+{"ie":2,"bvar":0}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"const":{"name":1,"us":[]}}
+{"ie":5,"const":{"name":2,"us":[]}}
+{"ie":6,"app":{"fn":5,"arg":4}}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"isProp":true,"allowsLargeElim":true}],"ctors":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":3}}
+{"thm":{"name":3,"levelParams":[],"type":4,"value":6}}

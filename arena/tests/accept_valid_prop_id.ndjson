@@ -1,0 +1,12 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"PropId"}}
+{"in":2,"str":{"pre":0,"str":"A"}}
+{"in":3,"str":{"pre":0,"str":"a"}}
+{"ie":1,"sort":0}
+{"ie":2,"bvar":0}
+{"ie":3,"bvar":1}
+{"ie":4,"forallE":{"name":3,"type":2,"body":3,"binderInfo":"default"}}
+{"ie":5,"forallE":{"name":2,"type":1,"body":4,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":3,"type":2,"body":2,"binderInfo":"default"}}
+{"ie":7,"lam":{"name":2,"type":1,"body":6,"binderInfo":"default"}}
+{"thm":{"name":1,"levelParams":[],"type":5,"value":7}}

@@ -1,0 +1,13 @@
+target/
+**/target/
+.lake/
+build/
+fixtures/
+lean_out/
+lean_lower_out/
+spine_bench/
+.git/
+__pycache__/
+*.sbir
+*.sbview
+*.exe

@@ -1,0 +1,5 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"PropInType"}}
+{"il":1,"succ":0}
+{"ie":1,"sort":1}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"isProp":true,"allowsLargeElim":false}],"ctors":[]}}

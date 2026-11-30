@@ -1,0 +1,55 @@
+{
+  "schema": "sbir-quorum-receipt-v1",
+  "file": "lean_lower_out/impTransA.sbir",
+  "filename": "impTransA.sbir",
+  "sbir_sha256": "2c64f5cd85665f46b1a09ec47ebc704249c7c6929646dc3b019b22d0cab4d497",
+  "sbir_bytes": 5680,
+  "header_merkle_root": "250fae1aafecad5ff3b3a8a76fc5808106970cef43d34a15eea74fa60ad731c1",
+  "decl_digest": "e7bfae3ba949b2c586f5656cd804ddbefe937b43c177d4046cee8f90cde90f05",
+  "verdict": 0,
+  "verdict_name": "ACCEPT",
+  "quorum_size": 5,
+  "min_quorum": 5,
+  "unanimous": true,
+  "hip_gpu_enabled": false,
+  "cpu_gpu_mismatches": null,
+  "checkers": [
+    {
+      "name": "c99_micro_clang",
+      "path": "checker/sbir-c99/build/sbir_micro_clang.exe",
+      "checker_sha256": "e80d58d1d19814c028e4d8e068ae5f0a758c9b0d096fe0a3c727310a3c7287c7",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    },
+    {
+      "name": "c99_micro_gcc",
+      "path": "checker/sbir-c99/build/sbir_micro_gcc.exe",
+      "checker_sha256": "de0a18e45f58e806cd722200e4ea5ab7edfea4f6bc82e7a8705974a105b0afe9",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    },
+    {
+      "name": "cpp_host_ref",
+      "path": "checker/sbir-gpu/build/sbir_host_ref.exe",
+      "checker_sha256": "d16afae0468992599405b0e34221072683298b34e88bbb9952ffc50a993fe756",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    },
+    {
+      "name": "python_sbir_ref",
+      "path": "ref-checker/sbir_ref.py",
+      "checker_sha256": "178535647061ea1a57f8eaf0082e8d98354f616602dd75341376a26b006eba0d",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    },
+    {
+      "name": "rust_sbir_cli",
+      "path": "checker/target/release/sbir-cli.exe",
+      "checker_sha256": "c45806f8e4125824c11401f73b93a113867a1e7ffd675d45caca4db627a6d185",
+      "verdict": 0,
+      "verdict_name": "ACCEPT"
+    }
+  ],
+  "generated_utc": "2026-11-26T17:41:42Z",
+  "receipt_sha256": "d243b4fe469e517dcf97f70815ac1b61e4d0bd36c1acd84b51eddafa7b88ded4"
+}

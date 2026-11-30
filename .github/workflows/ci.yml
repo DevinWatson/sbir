@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checker-and-lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Rust is pinned: 1.85 is the declared minimum (workspace rust-version, and
+      # the arena Docker image), so tests and Clippy run on a fixed lint set that
+      # does not change under us. Nightly is only for Miri. Every cargo call names
+      # its toolchain explicitly.
+      - name: Install Rust 1.85 (with Clippy) and nightly (with Miri)
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal --component clippy
+          rustup toolchain install nightly --profile minimal --component miri --component rust-src
+          rustup run 1.85.0 rustc --version
+          rustup run nightly rustc --version
+
+      - name: Rust workspace tests, Clippy, no_std, Miri, release build
+        working-directory: checker
+        run: |
+          cargo +1.85.0 test --workspace
+          cargo +1.85.0 clippy --workspace --all-targets -- -D warnings
+          cargo +1.85.0 check -p sbir-format --no-default-features
+          cargo +nightly miri test -p sbir-format
+          cargo +1.85.0 build --release -p sbir-cli
+
+      - name: Untrusted Rust tool tests (0 TCB LoC)
+        run: |
+          (cd tools/sbir-opt && cargo +1.85.0 test --offline)
+          (cd tools/sbir-spine && cargo +1.85.0 test --offline)
+          (cd tools/sbir-cas && cargo +1.85.0 test --offline)
+          (cd tools/sbir-spine-stream && cargo +1.85.0 test --offline)
+
+      - name: Emit fixtures and check they match the shipped receipt inputs
+        run: |
+          ./checker/target/release/sbir-cli emit-fixtures fixtures
+          for f in fixtures/*.sbir; do cmp "$f" "receipts/inputs/$(basename "$f")"; done
+
+      - name: Build host C++ reference of the GPU core
+        run: |
+          mkdir -p checker/sbir-gpu/build
+          g++ -O3 -std=c++17 -Wall -Wextra -Werror checker/sbir-gpu/src/sbir_host_ref.cpp -o checker/sbir-gpu/build/sbir_host_ref
+
+      - name: Build strict ISO C99 checker (GCC + Clang) and run it under UBSan/ASan
+        run: |
+          mkdir -p checker/sbir-c99/build
+          gcc -std=c99 -pedantic -Wall -Wextra -Werror -O2 checker/sbir-c99/sbir_micro.c checker/sbir-c99/sbir_micro_cli.c -o checker/sbir-c99/build/sbir_micro_gcc
+          clang -std=c99 -pedantic -Wall -Wextra -Werror -O2 checker/sbir-c99/sbir_micro.c checker/sbir-c99/sbir_micro_cli.c -o checker/sbir-c99/build/sbir_micro_clang
+          # -fno-sanitize-recover=all: undefined behaviour aborts (nonzero exit)
+          # instead of being printed and ignored.
+          clang -std=c99 -pedantic -Wall -Wextra -Werror -g -fsanitize=undefined,address -fno-sanitize-recover=all checker/sbir-c99/sbir_micro.c checker/sbir-c99/sbir_micro_cli.c -o checker/sbir-c99/build/sbir_micro_ubsan
+          export ASAN_OPTIONS=exitcode=99
+          export UBSAN_OPTIONS=exitcode=99:halt_on_error=1
+          for f in receipts/inputs/*.sbir; do
+            set +e
+            ./checker/sbir-c99/build/sbir_micro_ubsan "$f" > /dev/null
+            rc=$?
+            set -e
+            if [ "$rc" -eq 99 ] || [ "$rc" -gt 2 ]; then
+              echo "sanitizer or crash failure (rc=$rc) on $f"
+              exit 1
+            fi
+          done
+
+      - name: Lean Kernel Arena NDJSON suite (39/39 fixtures; see arena/README.md)
+        run: |
+          sh arena/run_tests.sh ./checker/target/release/sbir-cli
+
+      - name: Install elan; build Lean 4.37, Verify, axiom audit; re-emit Lean certificates
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake build
+          lake build SiliconIR.Verify silicon-pipeline silicon-strict-deps silicon-hammer-shrink silicon-export silicon-init-bench
+          lake env lean lean/SiliconIR/AxiomAudit.lean | tee axioms.log
+          lake env lean lean/SiliconIR/Verify.lean | tee -a axioms.log
+          ! grep -E "sorryAx|ofReduceBool|native_decide|trustCompiler" axioms.log
+          python3 scripts/merge_train.py --self-test
+          ./.lake/build/bin/silicon-emit lean_out
+          lake env ./.lake/build/bin/silicon-lower lean_lower_out
+          # The Lean-emitted certificates must match the shipped receipt inputs.
+          for f in lean_out/*.sbir lean_lower_out/*.sbir; do cmp "$f" "receipts/inputs/$(basename "$f")"; done
+
+      - name: Differential fuzzer
+        run: |
+          python3 fuzz/diff_fuzz.py --seed 42 --cases 1000
+
+      - name: Quorum certification & receipt re-check
+        run: |
+          # Fresh certification of the shipped inputs (into a scratch dir):
+          # - 6 eval-subset inputs: 4 distinct checker families (Rust, C99, C++, Python) -> --min-quorum 3
+          # - 7 full-kernel typing inputs: 2 distinct checker families (Rust, C99) -> --min-quorum 2
+          # - inconclusive_budget.sbir: unanimous INCONCLUSIVE must be refused by certify.
+          python3 quorum/sbir_quorum.py certify \
+            receipts/inputs/accept_*.sbir receipts/inputs/reject_*.sbir receipts/inputs/lean_*.sbir \
+            --out-dir /tmp/receipts --min-quorum 3
+          python3 quorum/sbir_quorum.py certify \
+            receipts/inputs/MyAnd.sbir receipts/inputs/MyBool.sbir \
+            receipts/inputs/impTransA.sbir receipts/inputs/impTransB.sbir \
+            receipts/inputs/polyId.sbir receipts/inputs/propIdA.sbir receipts/inputs/propIdB.sbir \
+            --out-dir /tmp/receipts --min-quorum 2
+          ! python3 quorum/sbir_quorum.py certify receipts/inputs/inconclusive_budget.sbir --out-dir /tmp/receipts --min-quorum 2
+          python3 quorum/sbir_quorum.py verify-receipt "receipts/*.receipt.json"
+
+  formal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Coq and CBMC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y coq cbmc
+          coqc --version
+          cbmc --version
+
+      - name: Coq model (coqc + coqchk + Print Assumptions)
+        run: |
+          coqc -Q formal/rocq "" formal/rocq/SBIR_v1.v
+          coqchk -R formal/rocq "" SBIR_v1
+          printf 'Require Import SBIR_v1.\nPrint Assumptions checkTrace_sound.\nPrint Assumptions checkTrace_consistent.\nPrint Assumptions validTrace_sound.\nPrint Assumptions consistency.\nPrint Assumptions sbirCtxOk_nonempty.\n' > /tmp/check_coq.v
+          coqc -Q formal/rocq "" /tmp/check_coq.v | tee coq_assumptions.log
+          ! grep -E "Axioms:" coq_assumptions.log
+
+      # The documented per-harness run (docs/FORMAL_VERIFICATION_RECEIPTS.md §2):
+      # memory safety plus sanity asserts on small symbolic inputs.
+      - name: CBMC harnesses on the C99 checker
+        run: |
+          sh checker/sbir-c99/run_cbmc.sh cbmc
+
+  # Kani bounded model checking on sbir-format (~8 min, <3 GB RSS).
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Kani on sbir-format (parser panic-freedom, SHA-256)
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+          cd checker && cargo kani -p sbir-format --output-format terse

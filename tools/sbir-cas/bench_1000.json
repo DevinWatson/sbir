@@ -1,0 +1,24 @@
+{
+  "edges": 2800,
+  "edits": 50,
+  "layers": 20,
+  "modules": 1000,
+  "proof_edit_scenario": {
+    "early_cutoff_rebuilds": 50,
+    "edits": 50,
+    "elapsed_us": 4766,
+    "naive_rebuilds": 876,
+    "skip_cache_hit": 810,
+    "skip_early_cutoff": 140,
+    "speedup_bps": 175200
+  },
+  "sig_edit_scenario": {
+    "early_cutoff_rebuilds": 190,
+    "edits": 50,
+    "elapsed_us": 4609,
+    "naive_rebuilds": 876,
+    "skip_cache_hit": 545,
+    "skip_early_cutoff": 265,
+    "speedup_bps": 46105
+  }
+}
