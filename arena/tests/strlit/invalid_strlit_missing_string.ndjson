@@ -1,0 +1,6 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"il":1,"succ":0}
+{"ie":1,"sort":1}
+{"in":1,"str":{"pre":0,"str":"strlit_orphan"}}
+{"ie":2,"strVal":"orphan"}
+{"def":{"name":1,"levelParams":[],"type":1,"value":2}}

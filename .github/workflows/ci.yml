@@ -69,9 +69,16 @@ jobs:
             fi
           done
 
-      - name: Lean Kernel Arena NDJSON suite (39/39 fixtures; see arena/README.md)
+      - name: Lean Kernel Arena NDJSON suite (54/54 fixtures + strlit; see arena/README.md)
         run: |
           sh arena/run_tests.sh ./checker/target/release/sbir-cli
+          cat arena/tests/strlit/prelude_strlit.ndjson arena/tests/strlit/accept_strlit_basic.suffix.ndjson | ./checker/target/release/sbir-cli --arena --enable-str-lit > /dev/null
+          for sf in arena/tests/strlit/invalid_*.suffix.ndjson; do
+            set +e
+            cat arena/tests/strlit/prelude_strlit.ndjson "$sf" | ./checker/target/release/sbir-cli --arena --enable-str-lit > /dev/null 2>&1
+            test $? -eq 1 || exit 1
+            set -e
+          done
 
       - name: Install elan; build Lean 4.37, Verify, axiom audit; re-emit Lean certificates
         run: |

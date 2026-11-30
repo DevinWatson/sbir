@@ -1,0 +1,17 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"il":1,"succ":0}
+{"sort":0,"ie":1}
+{"sort":1,"ie":2}
+{"in":1,"str":{"pre":0,"str":"False"}}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"isProp":true,"allowsLargeElim":true,"all":[1],"ctors":[]}],"ctors":[],"recs":[]}}
+{"const":{"name":1,"us":[]},"ie":3}
+{"in":2,"str":{"pre":0,"str":"BadA"}}
+{"in":3,"str":{"pre":0,"str":"BadB"}}
+{"in":4,"str":{"pre":2,"str":"mkA"}}
+{"in":5,"str":{"pre":3,"str":"mkB"}}
+{"const":{"name":2,"us":[]},"ie":4}
+{"const":{"name":3,"us":[]},"ie":5}
+{"forallE":{"name":0,"type":5,"body":3,"binderInfo":"default"},"ie":6}
+{"forallE":{"name":0,"type":6,"body":4,"binderInfo":"default"},"ie":7}
+{"forallE":{"name":0,"type":4,"body":5,"binderInfo":"default"},"ie":8}
+{"inductive":{"types":[{"name":2,"levelParams":[],"type":2,"numParams":0,"numIndices":0,"isProp":false,"allowsLargeElim":true,"all":[2,3],"ctors":[4]},{"name":3,"levelParams":[],"type":2,"numParams":0,"numIndices":0,"isProp":false,"allowsLargeElim":true,"all":[2,3],"ctors":[5]}],"ctors":[{"name":4,"induct":2,"cidx":0,"numParams":0,"type":7,"numFields":1},{"name":5,"induct":3,"cidx":0,"numParams":0,"type":8,"numFields":1}],"recs":[]}}

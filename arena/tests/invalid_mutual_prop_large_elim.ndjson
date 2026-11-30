@@ -1,0 +1,5 @@
+{"meta":{"format":"lean4export","version":"3.1.0"}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"Q"}}
+{"ie":0,"sort":0}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"isProp":true,"allowsLargeElim":true,"all":[1,2],"ctors":[]},{"name":2,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"isProp":true,"allowsLargeElim":false,"all":[1,2],"ctors":[]}],"ctors":[],"recs":[]}}

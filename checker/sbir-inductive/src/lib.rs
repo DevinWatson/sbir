@@ -165,9 +165,13 @@ fn check_subsingleton_ctor_fields(
     nf: u32,
     ctor_ty: u32,
 ) -> Result<(), IndError> {
-    if np as usize > MAX_ARGS {
+    if np as usize > MAX_ARGS || nf as usize > MAX_ARGS {
         return Err(IndError::DepthLimitExceeded(ind_id));
     }
+    let ind = view
+        .dep(ind_id)
+        .ok_or(IndError::InvalidLargeElimOnProp(ind_id))?;
+    let ni = ind.aux1;
     let mut param_doms = [0u32; MAX_ARGS];
     let mut cur = ctor_ty;
     for p in 0..np {
@@ -180,6 +184,8 @@ fn check_subsingleton_ctor_fields(
         param_doms[p as usize] = n.a;
         cur = n.b;
     }
+    let mut field_is_prop = [false; MAX_ARGS];
+    let mut all_prop = true;
     for f in 0..nf {
         let n = view
             .node(cur)
@@ -187,10 +193,61 @@ fn check_subsingleton_ctor_fields(
         if n.tag != NODE_PI {
             return Err(IndError::InvalidLargeElimOnProp(ind_id));
         }
-        if !is_prop_type_in_ctor(view, n.a, &param_doms, np, f, 0) {
-            return Err(IndError::InvalidLargeElimOnProp(ind_id));
+        let is_p = is_prop_type_in_ctor(view, n.a, &param_doms, np, f, 0);
+        field_is_prop[f as usize] = is_p;
+        if !is_p {
+            all_prop = false;
         }
         cur = n.b;
+    }
+    if all_prop {
+        return Ok(());
+    }
+    // Any non-Prop field must appear directly as an index argument in the constructor's
+    // return type `I params... indices...` (e.g., `x : alpha` in `Acc.intro x h : Acc r x`).
+    if ni == 0 || ni as usize > MAX_ARGS {
+        return Err(IndError::InvalidLargeElimOnProp(ind_id));
+    }
+    let mut ret_indices = [0u32; MAX_ARGS];
+    let mut total_args = 0u32;
+    let mut head = cur;
+    let mut steps = 0u32;
+    loop {
+        if steps > MAX_AST_DEPTH {
+            return Err(IndError::DepthLimitExceeded(ind_id));
+        }
+        let hn = view
+            .node(head)
+            .ok_or(IndError::InvalidLargeElimOnProp(ind_id))?;
+        if hn.tag == NODE_APP {
+            if total_args < ni {
+                ret_indices[total_args as usize] = hn.b;
+            }
+            total_args += 1;
+            head = hn.a;
+            steps += 1;
+        } else if hn.tag == NODE_CONST && hn.a == ind_id {
+            break;
+        } else {
+            return Err(IndError::InvalidLargeElimOnProp(ind_id));
+        }
+    }
+    if total_args != np + ni {
+        return Err(IndError::InvalidLargeElimOnProp(ind_id));
+    }
+    for f in 0..nf {
+        if !field_is_prop[f as usize] {
+            let target_bvar = nf - 1 - f;
+            let in_index = (0..ni).any(|i| {
+                matches!(
+                    view.node(ret_indices[i as usize]),
+                    Some(n) if n.tag == NODE_BVAR && n.a == target_bvar
+                )
+            });
+            if !in_index {
+                return Err(IndError::InvalidLargeElimOnProp(ind_id));
+            }
+        }
     }
     Ok(())
 }
@@ -211,6 +268,85 @@ fn level_is_zero_ind(view: &SbirView<'_>, lv_id: u32, depth: u32) -> Result<bool
     }
 }
 
+/// If `node_id` is `f x` where `f` is `λ _. #0` (`outParam`) or `f x _` where `f`
+/// is `λ _ _. #1` (`autoParam` / `optParam`), return `Some(x)`.
+fn unwrap_transparent_param_wrapper(view: &SbirView<'_>, node_id: u32) -> Option<u32> {
+    let n1 = view.node(node_id)?;
+    if n1.tag != NODE_APP {
+        return None;
+    }
+    let h1 = view.node(n1.a)?;
+    if h1.tag == NODE_CONST {
+        let dep = view.dep(h1.a)?;
+        if dep.kind == DEP_DEF && dep.val_node != NONE {
+            let lam = view.node(dep.val_node)?;
+            if lam.tag == NODE_LAM {
+                let body = view.node(lam.b)?;
+                if body.tag == NODE_BVAR && body.a == 0 {
+                    return Some(n1.b);
+                }
+            }
+        }
+        return None;
+    }
+    if h1.tag == NODE_APP {
+        let h2 = view.node(h1.a)?;
+        if h2.tag == NODE_CONST {
+            let dep = view.dep(h2.a)?;
+            if dep.kind == DEP_DEF && dep.val_node != NONE {
+                let l1 = view.node(dep.val_node)?;
+                if l1.tag == NODE_LAM {
+                    let l2 = view.node(l1.b)?;
+                    if l2.tag == NODE_LAM {
+                        let body = view.node(l2.b)?;
+                        if body.tag == NODE_BVAR && body.a == 1 {
+                            return Some(h1.b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pi_telescope_ends_in_prop(view: &SbirView<'_>, mut cur: u32, expected_arrows: u32) -> bool {
+    let mut arrows = 0u32;
+    let mut steps = 0u32;
+    loop {
+        if steps > MAX_AST_DEPTH {
+            return false;
+        }
+        steps += 1;
+        if let Some(inner) = unwrap_transparent_param_wrapper(view, cur) {
+            cur = inner;
+            continue;
+        }
+        let Some(n) = view.node(cur) else {
+            return false;
+        };
+        if n.tag == NODE_PI {
+            arrows += 1;
+            cur = n.b;
+        } else if n.tag == NODE_SORT {
+            return arrows == expected_arrows
+                && matches!(level_is_zero_ind(view, n.a, 0), Ok(true));
+        } else {
+            return false;
+        }
+    }
+}
+
+fn const_app_is_prop(view: &SbirView<'_>, dep_id: u32, steps: u32) -> bool {
+    let Some(dep) = view.dep(dep_id) else {
+        return false;
+    };
+    if dep.kind == DEP_INDUCTIVE && (dep.flags & DEP_FLAG_IS_PROP_IND) != 0 {
+        return true;
+    }
+    pi_telescope_ends_in_prop(view, dep.ty_node, steps)
+}
+
 fn is_prop_type_in_ctor(
     view: &SbirView<'_>,
     node_id: u32,
@@ -221,6 +357,9 @@ fn is_prop_type_in_ctor(
 ) -> bool {
     if depth > MAX_AST_DEPTH {
         return false;
+    }
+    if let Some(inner) = unwrap_transparent_param_wrapper(view, node_id) {
+        return is_prop_type_in_ctor(view, inner, param_doms, np, f, depth + 1);
     }
     let Some(dom) = view.node(node_id) else {
         return false;
@@ -243,12 +382,7 @@ fn is_prop_type_in_ctor(
             false
         }
         NODE_PI => is_prop_type_in_ctor(view, dom.b, param_doms, np, f + 1, depth + 1),
-        NODE_CONST => {
-            let Some(dep) = view.dep(dom.a) else {
-                return false;
-            };
-            dep.kind == DEP_INDUCTIVE && (dep.flags & DEP_FLAG_IS_PROP_IND) != 0
-        }
+        NODE_CONST => const_app_is_prop(view, dom.a, 0),
         NODE_APP => {
             let mut head = node_id;
             let mut steps = 0u32;
@@ -262,12 +396,21 @@ fn is_prop_type_in_ctor(
                 if hn.tag == NODE_APP {
                     head = hn.a;
                     steps += 1;
-                } else if hn.tag == NODE_CONST {
-                    let Some(dep) = view.dep(hn.a) else {
+                } else if hn.tag == NODE_BVAR {
+                    // `r a1 .. ak` where `r` is an inductive parameter whose
+                    // type is `A1 -> .. -> Ak -> Prop` (exactly `k` arrows):
+                    // the application is a proposition (e.g. `Equivalence r`).
+                    if hn.a < f {
                         return false;
-                    };
-                    return dep.kind == DEP_INDUCTIVE
-                        && (dep.flags & DEP_FLAG_IS_PROP_IND) != 0;
+                    }
+                    let offset_in_params = hn.a - f;
+                    if offset_in_params >= np {
+                        return false;
+                    }
+                    let p = np - 1 - offset_in_params;
+                    return pi_telescope_ends_in_prop(view, param_doms[p as usize], steps);
+                } else if hn.tag == NODE_CONST {
+                    return const_app_is_prop(view, hn.a, steps);
                 } else {
                     return false;
                 }
@@ -460,6 +603,8 @@ fn check_strictly_positive_field(
         NODE_APP => {
             // Unwind application spine. If head is `Const(ind_id, us)`, verify universe args,
             // uniform parameter BVars, and that no argument mentions `ind_id`.
+            // If head is a previously-declared `DEP_INDUCTIVE` container, allow `ind_id` only in
+            // strictly-positive parameter positions (never in indices).
             // Otherwise, NEITHER head NOR any argument may mention `ind_id` (guards against #14576).
             let mut args = [0u32; MAX_ARGS];
             let mut arg_count = 0usize;
@@ -473,9 +618,6 @@ fn check_strictly_positive_field(
                     .node(head)
                     .ok_or(IndError::NonStrictlyPositiveField(ctor_id))?;
                 if hn.tag == NODE_APP {
-                    if mentions_dep(view, hn.b, ind_id, 0, visited, visited_len)? {
-                        return Err(IndError::NestedPhantomParamViolation(ctor_id));
-                    }
                     if arg_count >= MAX_ARGS {
                         return Err(IndError::DepthLimitExceeded(ctor_id));
                     }
@@ -485,6 +627,11 @@ fn check_strictly_positive_field(
                     steps += 1;
                 } else {
                     if hn.tag == NODE_CONST && hn.a == ind_id {
+                        for &arg_id in &args[..arg_count] {
+                            if mentions_dep(view, arg_id, ind_id, 0, visited, visited_len)? {
+                                return Err(IndError::NestedPhantomParamViolation(ctor_id));
+                            }
+                        }
                         if hn.c != ind_uparams as u32 {
                             return Err(IndError::CtorBadReturnHead(ctor_id));
                         }
@@ -506,6 +653,47 @@ fn check_strictly_positive_field(
                             }
                         }
                         return Ok(());
+                    }
+                    if hn.tag == NODE_CONST {
+                        if let Some(c_dep) = view.dep(hn.a) {
+                            if c_dep.kind == DEP_INDUCTIVE
+                                && arg_count == (c_dep.aux0 + c_dep.aux1) as usize
+                            {
+                                // Index arguments (first `c_dep.aux1` in `args`) must not mention `ind_id`.
+                                for &idx_arg in &args[..c_dep.aux1 as usize] {
+                                    if mentions_dep(view, idx_arg, ind_id, 0, visited, visited_len)? {
+                                        return Err(IndError::NestedPhantomParamViolation(ctor_id));
+                                    }
+                                }
+                                // Parameter arguments mentioning `ind_id` must themselves be strictly positive.
+                                for p in 0..c_dep.aux0 as usize {
+                                    let p_arg = args[arg_count - 1 - p];
+                                    if mentions_dep(view, p_arg, ind_id, 0, visited, visited_len)? {
+                                        check_strictly_positive_field(
+                                            view,
+                                            p_arg,
+                                            ind_id,
+                                            ind_uparams,
+                                            np,
+                                            ni,
+                                            field_idx,
+                                            pi_depth,
+                                            ctor_id,
+                                            depth + 1,
+                                            visited,
+                                            visited_len,
+                                        )?;
+                                    }
+                                }
+                                check_other_dep_ref(view, hn.a, ind_id, ctor_id, visited, visited_len)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    for &arg_id in &args[..arg_count] {
+                        if mentions_dep(view, arg_id, ind_id, 0, visited, visited_len)? {
+                            return Err(IndError::NestedPhantomParamViolation(ctor_id));
+                        }
                     }
                     if mentions_dep(view, head, ind_id, 0, visited, visited_len)? {
                         return Err(IndError::NonStrictlyPositiveField(ctor_id));
@@ -596,8 +784,11 @@ fn check_other_dep_ref(
     }
     visited[visited_len] = other_dep;
     let np = dep.aux0;
-    let ni = dep.aux1;
     let num_ctors = dep.aux2;
+    let (target_uparams, target_np, target_ni) = match view.dep(target_ind) {
+        Some(t) if t.kind == DEP_INDUCTIVE => (t.num_uparams, t.aux0, t.aux1),
+        _ => (dep.num_uparams, dep.aux0, dep.aux1),
+    };
     for idx in 0..num_ctors {
         let Some(c_id) = view.list_elem(dep.spec_off + idx) else {
             continue;
@@ -632,9 +823,9 @@ fn check_other_dep_ref(
                 view,
                 fn_node.a,
                 target_ind,
-                dep.num_uparams,
-                np,
-                ni,
+                target_uparams,
+                target_np,
+                target_ni,
                 f_idx,
                 0,
                 ctor_id,

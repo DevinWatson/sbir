@@ -13,7 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use sbir_core::bignat::BigNat;
 use sbir_core::{InconclusiveReason, RejectReason, Verdict};
+use sbir_format::{sha256::Sha256, MAX_LIMBS_CAP};
 
 /// Standard axioms permitted in accepted streams.
 pub const STD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -277,7 +279,9 @@ pub enum ExprNode {
     Pi(Expr, Expr),
     Let(Expr, Expr, Expr),
     Proj(usize, u32, Expr),
-    NatVal(u64),
+    NatVal(BigNat),
+    /// String literal (only constructible under `--enable-str-lit`).
+    StrVal(Rc<str>),
 }
 
 impl PartialEq for ExprNode {
@@ -293,6 +297,7 @@ impl PartialEq for ExprNode {
                 (Self::Sort(u), Self::Sort(v)) if u == v => {}
                 (Self::Const(i, u), Self::Const(j, v)) if i == j && u == v => {}
                 (Self::NatVal(i), Self::NatVal(j)) if i == j => {}
+                (Self::StrVal(i), Self::StrVal(j)) if i == j => {}
                 (Self::App(f, x), Self::App(g, y))
                 | (Self::Pi(f, x), Self::Pi(g, y))
                 | (Self::Lam(f, x), Self::Lam(g, y)) => {
@@ -322,7 +327,7 @@ pub fn has_loose_bvars(e: &Expr, depth: u32) -> bool {
         }
         let n = match e.as_ref() {
             ExprNode::BVar(k) => u64::from(*k) + 1,
-            ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(..) | ExprNode::NatVal(_) => 0,
+            ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(..) | ExprNode::NatVal(_) | ExprNode::StrVal(_) => 0,
             ExprNode::App(f, a) => needed(f, memo).max(needed(a, memo)),
             ExprNode::Lam(t, b) | ExprNode::Pi(t, b) => {
                 needed(t, memo).max(needed(b, memo).saturating_sub(1))
@@ -360,7 +365,7 @@ fn instantiate_rec(
             std::cmp::Ordering::Greater => Rc::new(ExprNode::BVar(*k - 1)),
             std::cmp::Ordering::Less => e.clone(),
         },
-        ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::NatVal(_) => {
+        ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::NatVal(_) | ExprNode::StrVal(_) => {
             e.clone()
         }
         ExprNode::App(f, a) => {
@@ -435,7 +440,7 @@ fn abstract_fvar_rec(
         | ExprNode::FVar(_)
         | ExprNode::Sort(_)
         | ExprNode::Const(_, _)
-        | ExprNode::NatVal(_) => e.clone(),
+        | ExprNode::NatVal(_) | ExprNode::StrVal(_) => e.clone(),
         ExprNode::App(f, a) => {
             let nf = abstract_fvar_rec(f, fvar_id, depth, memo);
             let na = abstract_fvar_rec(a, fvar_id, depth, memo);
@@ -503,7 +508,7 @@ fn subst_fvar_rec(e: &Expr, fvar_id: u32, val: &Expr, memo: &mut HashMap<usize, 
         | ExprNode::FVar(_)
         | ExprNode::Sort(_)
         | ExprNode::Const(_, _)
-        | ExprNode::NatVal(_) => e.clone(),
+        | ExprNode::NatVal(_) | ExprNode::StrVal(_) => e.clone(),
         ExprNode::App(f, a) => {
             let nf = subst_fvar_rec(f, fvar_id, val, memo);
             let na = subst_fvar_rec(a, fvar_id, val, memo);
@@ -568,7 +573,7 @@ fn subst_level_params_rec(e: &Expr, args: &[Rc<Level>], memo: &mut HashMap<usize
         return c.clone();
     }
     let res = match e.as_ref() {
-        ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::NatVal(_) => e.clone(),
+        ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::NatVal(_) | ExprNode::StrVal(_) => e.clone(),
         ExprNode::Sort(l) => Rc::new(ExprNode::Sort(Level::subst_params(l, args))),
         ExprNode::Const(d, us) => {
             let nus: Vec<Rc<Level>> = us.iter().map(|u| Level::subst_params(u, args)).collect();
@@ -601,31 +606,31 @@ fn subst_level_params_rec(e: &Expr, args: &[Rc<Level>], memo: &mut HashMap<usize
     res
 }
 
-fn contains_const(e: &Expr, target: usize) -> bool {
+fn contains_any_const(e: &Expr, targets: &[usize]) -> bool {
     let mut seen: HashSet<usize> = HashSet::new();
-    contains_const_rec(e, target, &mut seen)
+    contains_any_const_rec(e, targets, &mut seen)
 }
 
-fn contains_const_rec(e: &Expr, target: usize, seen: &mut HashSet<usize>) -> bool {
+fn contains_any_const_rec(e: &Expr, targets: &[usize], seen: &mut HashSet<usize>) -> bool {
     let ptr = Rc::as_ptr(e) as usize;
     if !seen.insert(ptr) {
         return false;
     }
     match e.as_ref() {
-        ExprNode::Const(d, _) => *d == target,
-        ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::NatVal(_) => false,
+        ExprNode::Const(d, _) => targets.contains(d),
+        ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::NatVal(_) | ExprNode::StrVal(_) => false,
         ExprNode::App(f, a) => {
-            contains_const_rec(f, target, seen) || contains_const_rec(a, target, seen)
+            contains_any_const_rec(f, targets, seen) || contains_any_const_rec(a, targets, seen)
         }
         ExprNode::Lam(t, b) | ExprNode::Pi(t, b) => {
-            contains_const_rec(t, target, seen) || contains_const_rec(b, target, seen)
+            contains_any_const_rec(t, targets, seen) || contains_any_const_rec(b, targets, seen)
         }
         ExprNode::Let(t, v, b) => {
-            contains_const_rec(t, target, seen)
-                || contains_const_rec(v, target, seen)
-                || contains_const_rec(b, target, seen)
+            contains_any_const_rec(t, targets, seen)
+                || contains_any_const_rec(v, targets, seen)
+                || contains_any_const_rec(b, targets, seen)
         }
-        ExprNode::Proj(_, _, s) => contains_const_rec(s, target, seen),
+        ExprNode::Proj(_, _, s) => contains_any_const_rec(s, targets, seen),
     }
 }
 
@@ -661,6 +666,7 @@ pub enum QuotKind {
 pub struct IndInfo {
     pub is_structure: bool,
     pub num_params: usize,
+    pub num_indices: usize,
     pub is_prop: bool,
     pub ctors: Vec<usize>,
 }
@@ -713,12 +719,300 @@ pub struct Decl {
     pub kind: DeclKind,
 }
 
+/// Verified ids of the declarations string literals depend on.
+#[derive(Clone, Debug)]
+pub struct StrPrims {
+    pub string: usize,
+    pub char_id: usize,
+    pub nil: usize,
+    pub cons: usize,
+    pub of_nat: usize,
+    pub of_list: usize,
+}
+
+/// Lean 4 kernel GMP-accelerated `Nat` operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Gcd,
+    Beq,
+    Ble,
+    Land,
+    Lor,
+    Xor,
+    Shl,
+    Shr,
+    Pow,
+    Log2,
+}
+
+impl NatOp {
+    fn from_name(n: &str) -> Option<Self> {
+        Some(match n {
+            "Nat.add" => Self::Add,
+            "Nat.sub" => Self::Sub,
+            "Nat.mul" => Self::Mul,
+            "Nat.div" => Self::Div,
+            "Nat.mod" => Self::Mod,
+            "Nat.gcd" => Self::Gcd,
+            "Nat.beq" => Self::Beq,
+            "Nat.ble" => Self::Ble,
+            "Nat.land" => Self::Land,
+            "Nat.lor" => Self::Lor,
+            "Nat.xor" => Self::Xor,
+            "Nat.shiftLeft" => Self::Shl,
+            "Nat.shiftRight" => Self::Shr,
+            "Nat.pow" => Self::Pow,
+            "Nat.log2" => Self::Log2,
+            _ => return None,
+        })
+    }
+
+    fn arity(self) -> usize {
+        if self == Self::Log2 {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+/// Merkle digests (SHA-256, hex) of the genuine Lean 4.37 `Nat.*` primitive
+/// declarations: each digest covers the declaration's name, type and body
+/// together with the digests of every declaration it references. A
+/// declaration whose name matches but whose digest differs is NOT accelerated
+/// and keeps pure delta semantics (fail-closed).
+pub const NAT_PRIM_DIGESTS: &[(&str, &str)] = &[
+    ("Nat.add", "d5c6738025bc033d0add85a69f2f0a50499ca16c0eeda829a8e0705d89d70423"),
+    ("Nat.sub", "257c53083c1f9926a890fd72c152620d4b119df73fd663977a1d72609c623551"),
+    ("Nat.mul", "0d90847947d914c45b61ce9cc9c7049439e188b00b9ac1024ca67e64c2c25128"),
+    ("Nat.beq", "22f719a151f08a1cc17bc03e7d9583b57f70e47287c5e5588694d9b6c3840add"),
+    ("Nat.ble", "e21b9ddfcf6ed67d4235f5b8f861d643d0625d454ca9073452d11f7a03d4ff0b"),
+    ("Nat.div", "b7149369919362f439338b8fe7b879497c08dcab40ae5f8e0a6308c5026d170b"),
+    ("Nat.mod", "d1f320ebbdd3e55377ca852340dd1efb7bdd9a71572b8e3ef68a8577db62e208"),
+    ("Nat.gcd", "4eccc5515dfedf7bb7e28dacde93c9d67bdbaed44fabdfcb2c9b2561bb4e3fc2"),
+    ("Nat.land", "fd9154a03ebed696b93fdfcf323f816040c17eb25d355908ee6e57efd4843c82"),
+    ("Nat.lor", "18dcd3621a646447d05b51784ad5c78f3ef36ce89dfdd80be0327b8974780858"),
+    ("Nat.xor", "75ce804e2140fabd812b07491d5a251efc46780fb27a4f070dcf4154ed294826"),
+    ("Nat.shiftLeft", "0d56a045f0f814d10f06e9f4596147fb4ddc3ca7f8025ada99ba1b29f62a1900"),
+    ("Nat.shiftRight", "ba29f2926472cf5e08f59f85783c30f7842a138603dc7cff7b6e98f586d09cc8"),
+    ("Nat.pow", "bf3c57747246196ed06c7b359cbe8f27a1b88b8140399bc6797531fb6cb8611f"),
+    ("Nat.log2", "1cd7b923455553e395177cf45616ab5fc14d53aa0079776a3b8b6b5c97485c98"),
+];
+
+fn digest_u64(h: &mut Sha256, v: u64) {
+    h.update_u64_le(v);
+}
+
+fn digest_str(h: &mut Sha256, s: &str) {
+    digest_u64(h, s.len() as u64);
+    h.update(s.as_bytes());
+}
+
+fn level_digest(h: &mut Sha256, l: &Level) {
+    match l {
+        Level::Zero => h.update_u8(0),
+        Level::Succ(a) => {
+            h.update_u8(1);
+            level_digest(h, a);
+        }
+        Level::Max(a, b) => {
+            h.update_u8(2);
+            level_digest(h, a);
+            level_digest(h, b);
+        }
+        Level::IMax(a, b) => {
+            h.update_u8(3);
+            level_digest(h, a);
+            level_digest(h, b);
+        }
+        Level::Param(i) => {
+            h.update_u8(4);
+            digest_u64(h, *i as u64);
+        }
+    }
+}
+
+impl KernelEnv {
+    /// Hex Merkle digest of declaration `id` (see [`NAT_PRIM_DIGESTS`]).
+    pub fn decl_digest_hex(&mut self, id: usize) -> String {
+        use std::fmt::Write as _;
+        let d = self.decl_digest(id);
+        let mut s = String::with_capacity(d.len() * 2);
+        for b in d {
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn decl_digest(&mut self, id: usize) -> [u8; 32] {
+        if let Some(d) = self.digest_memo.get(&id) {
+            return *d;
+        }
+        let decl = self.decls[id].clone();
+        let mut h = Sha256::new();
+        digest_str(&mut h, &decl.name);
+        digest_u64(&mut h, decl.nparams as u64);
+        let mut ememo: HashMap<usize, [u8; 32]> = HashMap::new();
+        let ty = self.expr_digest(&decl.ty, &mut ememo);
+        h.update(&ty);
+        match &decl.kind {
+            DeclKind::Axiom => h.update_u8(20),
+            DeclKind::Def { value, is_opaque, .. } => {
+                h.update_u8(21);
+                h.update_u8(u8::from(*is_opaque));
+                let v = self.expr_digest(value, &mut ememo);
+                h.update(&v);
+            }
+            DeclKind::Thm => h.update_u8(22),
+            // Inductive / constructor / recursor digests deliberately omit
+            // anything that can refer back to the declaration itself
+            // (constructor lists, recursor rules); those are validated by
+            // the inductive checker.
+            DeclKind::Inductive(i) => {
+                h.update_u8(23);
+                digest_u64(&mut h, i.num_params as u64);
+                digest_u64(&mut h, i.num_indices as u64);
+                h.update_u8(u8::from(i.is_prop));
+            }
+            DeclKind::Ctor(c) => {
+                h.update_u8(24);
+                digest_u64(&mut h, c.num_params as u64);
+                digest_u64(&mut h, c.num_fields as u64);
+            }
+            DeclKind::Rec(r) => {
+                h.update_u8(25);
+                digest_u64(&mut h, r.num_params as u64);
+                digest_u64(&mut h, r.rules.len() as u64);
+            }
+            DeclKind::Quot(q) => {
+                h.update_u8(26);
+                h.update_u8(*q as u8);
+            }
+        }
+        let d = h.finalize();
+        self.digest_memo.insert(id, d);
+        d
+    }
+
+    fn expr_digest(&mut self, e: &Expr, memo: &mut HashMap<usize, [u8; 32]>) -> [u8; 32] {
+        let key = Rc::as_ptr(e) as usize;
+        if let Some(d) = memo.get(&key) {
+            return *d;
+        }
+        let mut h = Sha256::new();
+        match e.as_ref() {
+            ExprNode::BVar(i) => {
+                h.update_u8(0);
+                digest_u64(&mut h, u64::from(*i));
+            }
+            ExprNode::FVar(i) => {
+                h.update_u8(1);
+                digest_u64(&mut h, u64::from(*i));
+            }
+            ExprNode::Sort(l) => {
+                h.update_u8(2);
+                level_digest(&mut h, l);
+            }
+            ExprNode::Const(id, us) => {
+                h.update_u8(3);
+                let d = self.decl_digest(*id);
+                h.update(&d);
+                digest_u64(&mut h, us.len() as u64);
+                for l in us {
+                    level_digest(&mut h, l);
+                }
+            }
+            ExprNode::App(f, a) => {
+                h.update_u8(4);
+                let (x, y) = (self.expr_digest(f, memo), self.expr_digest(a, memo));
+                h.update(&x);
+                h.update(&y);
+            }
+            ExprNode::Lam(t, b) | ExprNode::Pi(t, b) => {
+                h.update_u8(if matches!(e.as_ref(), ExprNode::Lam(..)) { 5 } else { 6 });
+                let (x, y) = (self.expr_digest(t, memo), self.expr_digest(b, memo));
+                h.update(&x);
+                h.update(&y);
+            }
+            ExprNode::Let(t, v, b) => {
+                h.update_u8(7);
+                for c in [t, v, b] {
+                    let d = self.expr_digest(c, memo);
+                    h.update(&d);
+                }
+            }
+            ExprNode::Proj(ind, i, s) => {
+                h.update_u8(8);
+                let d = self.decl_digest(*ind);
+                h.update(&d);
+                digest_u64(&mut h, u64::from(*i));
+                let sd = self.expr_digest(s, memo);
+                h.update(&sd);
+            }
+            ExprNode::NatVal(n) => {
+                h.update_u8(9);
+                digest_u64(&mut h, n.limbs.len() as u64);
+                for l in &n.limbs {
+                    h.update_u32_le(*l);
+                }
+            }
+            ExprNode::StrVal(s) => {
+                h.update_u8(10);
+                digest_str(&mut h, s);
+            }
+        }
+        let d = h.finalize();
+        memo.insert(key, d);
+        d
+    }
+
+    /// Called after a definition is verified and added: if it is a genuine
+    /// Lean 4.37 `Nat.*` primitive (by Merkle digest) enable literal
+    /// acceleration for it.
+    pub fn note_possible_nat_prim(&mut self, id: usize) {
+        let name = self.decls[id].name.clone();
+        let Some(op) = NatOp::from_name(&name) else {
+            return;
+        };
+        if !matches!(self.decls[id].kind, DeclKind::Def { .. }) {
+            return;
+        }
+        let hex = self.decl_digest_hex(id);
+        let genuine = self.nat_id.is_some()
+            && NAT_PRIM_DIGESTS
+                .iter()
+                .any(|(n, d)| *n == name.as_str() && *d == hex.as_str());
+        self.nat_prim_log.push((name.clone(), hex.clone()));
+        if self.print_nat_prim_digests {
+            eprintln!("NATPRIM {} {} genuine={}", name, hex, genuine);
+        }
+        if genuine {
+            self.nat_ops.insert(id, op);
+        }
+    }
+}
+
 pub struct KernelEnv {
     pub decls: Vec<Decl>,
     pub name_to_id: HashMap<String, usize>,
     pub nat_id: Option<usize>,
     pub nat_zero_id: Option<usize>,
     pub nat_succ_id: Option<usize>,
+    /// Opt-in (`--enable-str-lit`): permit `StrVal` literals.
+    pub str_lit: bool,
+    /// Diagnostic (`--print-nat-prim-digests`): log every `Nat.*` primitive candidate.
+    pub print_nat_prim_digests: bool,
+    /// Declarations proven (by Merkle digest) to be the genuine Lean 4.37
+    /// `Nat.*` primitives whose literal arithmetic the kernel may accelerate.
+    pub nat_ops: HashMap<usize, NatOp>,
+    /// `(name, digest-hex)` of every candidate `Nat.*` primitive seen.
+    pub nat_prim_log: Vec<(String, String)>,
+    digest_memo: HashMap<usize, [u8; 32]>,
     pub non_std_axioms: Vec<String>,
 }
 
@@ -730,6 +1024,11 @@ impl KernelEnv {
             nat_id: None,
             nat_zero_id: None,
             nat_succ_id: None,
+            str_lit: false,
+            print_nat_prim_digests: false,
+            nat_ops: HashMap::new(),
+            nat_prim_log: Vec::new(),
+            digest_memo: HashMap::new(),
             non_std_axioms: Vec::new(),
         }
     }
@@ -778,6 +1077,7 @@ pub struct Checker<'a> {
     reduced: HashMap<(u32, bool, NodeKey), Expr>,
     equal: HashMap<(u32, NodeKey, NodeKey), bool>,
     next_fvar: u32,
+    str_prims: Option<StrPrims>,
     infer_fuel: usize,
     whnf_fuel: usize,
     def_eq_fuel: usize,
@@ -786,11 +1086,12 @@ pub struct Checker<'a> {
     line_no: usize,
 }
 
-const MAX_DEPTH: usize = 1024;
-const MAX_CACHE_ENTRIES: usize = 32_768;
-const INIT_WHNF_FUEL: usize = 1_000_000;
-const INIT_DEF_EQ_FUEL: usize = 100_000;
-const INIT_LEVEL_FUEL: usize = 16_384;
+const MAX_DEPTH: usize = 4096;
+const MAX_CACHE_ENTRIES: usize = 262_144;
+const INIT_INFER_FUEL: usize = 20_000_000;
+const INIT_WHNF_FUEL: usize = 20_000_000;
+const INIT_DEF_EQ_FUEL: usize = 20_000_000;
+const INIT_LEVEL_FUEL: usize = 2_000_000;
 
 impl<'a> Checker<'a> {
     pub fn new(env: &'a KernelEnv, line_no: usize) -> Self {
@@ -801,7 +1102,8 @@ impl<'a> Checker<'a> {
             reduced: HashMap::new(),
             equal: HashMap::new(),
             next_fvar: 1,
-            infer_fuel: 200_000,
+            str_prims: None,
+            infer_fuel: INIT_INFER_FUEL,
             whnf_fuel: INIT_WHNF_FUEL,
             def_eq_fuel: INIT_DEF_EQ_FUEL,
             level_fuel: INIT_LEVEL_FUEL,
@@ -864,9 +1166,10 @@ impl<'a> Checker<'a> {
         let result = self.whnf_uncached(e, unfold_delta);
         self.leave();
         let result = result?;
-        if self.reduced.len() < MAX_CACHE_ENTRIES {
-            self.reduced.insert(key, result.clone());
+        if self.reduced.len() >= MAX_CACHE_ENTRIES {
+            self.reduced.clear();
         }
+        self.reduced.insert(key, result.clone());
         Ok(result)
     }
 
@@ -897,7 +1200,12 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 ExprNode::Proj(ind_id, idx, s) => {
-                    let ws = self.whnf_impl(&s, true)?;
+                    let mut ws = self.whnf_impl(&s, true)?;
+                    if let ExprNode::StrVal(sv) = ws.as_ref() {
+                        let sv = sv.clone();
+                        let ex = self.str_expand(&sv)?;
+                        ws = self.whnf_impl(&ex, true)?;
+                    }
                     let mut args = Vec::new();
                     let head = collect_app_spine(&ws, &mut args);
                     if let ExprNode::Const(cid, _) = head.as_ref() {
@@ -951,10 +1259,13 @@ impl<'a> Checker<'a> {
                         continue;
                     }
 
-                    // 2. Reduce head if it's a reducible non-Const (e.g. Let/Proj/FVar)
+                    // 2. Reduce head if it's a reducible non-Const (e.g. Let/Proj/FVar).
+                    // Use `unfold_delta = false` so projecting a typeclass field such as
+                    // `Mul.mul Nat.instMul` -> `Nat.mul` stops at `Const(Nat.mul)` and lets
+                    // `reduce_nat_app` accelerate the applied primitive before delta unfolding.
                     let whead = match head.as_ref() {
                         ExprNode::FVar(_) | ExprNode::Let(_, _, _) | ExprNode::Proj(_, _, _) => {
-                            let wh = self.whnf_impl(&head, unfold_delta)?;
+                            let wh = self.whnf_impl(&head, false)?;
                             if !Rc::ptr_eq(&wh, &head) && wh != head {
                                 cur = mk_app_spine(wh, &args);
                                 continue;
@@ -972,10 +1283,20 @@ impl<'a> Checker<'a> {
                         if self.env.nat_succ_id == Some(did) {
                             let arg = self.whnf_impl(&args[0], true)?;
                             if let ExprNode::NatVal(n) = arg.as_ref() {
-                                if let Some(next) = n.checked_add(1) {
-                                    cur = mk_app_spine(Rc::new(ExprNode::NatVal(next)), &args[1..]);
-                                    continue;
-                                }
+                                let next = n.add(&BigNat::from_u64(1), MAX_LIMBS_CAP).map_err(
+                                    |reason| {
+                                        decline(self.line_no, reason, "Nat.succ literal overflow")
+                                    },
+                                )?;
+                                cur = mk_app_spine(Rc::new(ExprNode::NatVal(next)), &args[1..]);
+                                continue;
+                            }
+                        }
+
+                        if unfold_delta {
+                            if let Some(r) = self.reduce_nat_app(&cur)? {
+                                cur = r;
+                                continue;
                             }
                         }
 
@@ -1075,15 +1396,29 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // String literal major premise: expand to the checked `String.ofList`
+        // form and reduce to its constructor application first.
+        if let ExprNode::StrVal(sv) = wmajor.as_ref() {
+            let sv = sv.clone();
+            let ex = self.str_expand(&sv)?;
+            let wm = self.whnf(&ex)?;
+            if matches!(wm.as_ref(), ExprNode::StrVal(_)) {
+                return Ok(None);
+            }
+            return self.try_reduce_rec(rec, us, args, major_idx, &wm);
+        }
+
         // Handle NatVal major premise for Nat.rec
         if Some(rec.ind_id) == self.env.nat_id {
             if let ExprNode::NatVal(n) = wmajor.as_ref() {
-                let (target_ctor_id, field_opt) = if *n == 0 {
+                let (target_ctor_id, field_opt) = if n.is_zero() {
                     (self.env.nat_zero_id, None)
                 } else {
                     (
                         self.env.nat_succ_id,
-                        Some(Rc::new(ExprNode::NatVal(*n - 1))),
+                        Some(Rc::new(ExprNode::NatVal(
+                            n.sub_trunc(&BigNat::from_u64(1)),
+                        ))),
                     )
                 };
                 if let Some(cid) = target_ctor_id {
@@ -1105,13 +1440,36 @@ impl<'a> Checker<'a> {
         let c_head = collect_app_spine(wmajor, &mut c_args);
         if let ExprNode::Const(cid, _) = c_head.as_ref() {
             if let Some(rule) = rec.rules.iter().find(|r| r.ctor_id == *cid) {
-                if c_args.len() == rec.num_params + rule.nfields {
+                let ctor_num_params = match &self.env.decls[*cid].kind {
+                    DeclKind::Ctor(ci) => ci.num_params,
+                    _ => rec.num_params,
+                };
+                if c_args.len() == ctor_num_params + rule.nfields {
                     let mut rhs = subst_level_params(&rule.rhs, us);
                     let pmm = rec.num_params + rec.num_motives + rec.num_minors;
                     rhs = mk_app_spine(rhs, &args[..pmm]);
-                    let fields: Vec<Expr> = c_args[rec.num_params..]
+                    let fields: Vec<Expr> = c_args[ctor_num_params..]
                         .iter()
                         .map(|&x| x.clone())
+                        .collect();
+                    rhs = mk_app_spine(rhs, &fields);
+                    rhs = mk_app_spine(rhs, &args[major_idx + 1..]);
+                    return Ok(Some(rhs));
+                }
+            }
+        }
+
+        // Structure eta-expansion for 1-constructor non-Prop structures (num_indices == 0):
+        // expand `major` into `[Proj(ind_id, 0, major), ..., Proj(ind_id, nfields - 1, major)]`.
+        if rec.rules.len() == 1 && rec.num_indices == 0 {
+            if let DeclKind::Inductive(ind_info) = &self.env.decls[rec.ind_id].kind {
+                if ind_info.is_structure && !ind_info.is_prop {
+                    let rule = &rec.rules[0];
+                    let mut rhs = subst_level_params(&rule.rhs, us);
+                    let pmm = rec.num_params + rec.num_motives + rec.num_minors;
+                    rhs = mk_app_spine(rhs, &args[..pmm]);
+                    let fields: Vec<Expr> = (0..rule.nfields as u32)
+                        .map(|idx| Rc::new(ExprNode::Proj(rec.ind_id, idx, wmajor.clone())))
                         .collect();
                     rhs = mk_app_spine(rhs, &fields);
                     rhs = mk_app_spine(rhs, &args[major_idx + 1..]);
@@ -1155,9 +1513,10 @@ impl<'a> Checker<'a> {
         let result = self.infer_type_core(e);
         self.leave();
         let result = result?;
-        if self.inferred.len() < MAX_CACHE_ENTRIES {
-            self.inferred.insert(key, result.clone());
+        if self.inferred.len() >= MAX_CACHE_ENTRIES {
+            self.inferred.clear();
         }
+        self.inferred.insert(key, result.clone());
         Ok(result)
     }
 
@@ -1267,10 +1626,10 @@ impl<'a> Checker<'a> {
                         ))
                     }
                 };
-                if !ind_info.is_structure {
+                if !ind_info.is_structure || ind_info.num_indices > 0 {
                     return Err(reject(
                         self.line_no,
-                        "projection on inductive with != 1 constructor",
+                        "projection on non-structure or indexed inductive",
                     ));
                 }
                 let ctor_id = ind_info.ctors[0];
@@ -1297,8 +1656,14 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let _ = s_did;
-                if s_args_ref.len() < ind_info.num_params {
-                    return Err(reject(self.line_no, "projected struct missing parameters"));
+                if s_us.len() != ind_decl.nparams {
+                    return Err(reject(
+                        self.line_no,
+                        "projected struct universe level arity mismatch",
+                    ));
+                }
+                if s_args_ref.len() != ind_info.num_params {
+                    return Err(reject(self.line_no, "projected struct parameter arity mismatch"));
                 }
                 let s_args: Vec<Expr> = s_args_ref.into_iter().cloned().collect();
 
@@ -1346,6 +1711,10 @@ impl<'a> Checker<'a> {
 
                 Ok(field_ty)
             }
+            ExprNode::StrVal(_) => {
+                let prims = self.str_prims()?;
+                Ok(Rc::new(ExprNode::Const(prims.string, Vec::new())))
+            }
             ExprNode::NatVal(_) => {
                 let nat_id = self.env.nat_id.ok_or_else(|| {
                     decline(
@@ -1371,9 +1740,10 @@ impl<'a> Checker<'a> {
         let result = self.def_eq_core(t1, t2);
         self.leave();
         let result = result?;
-        if self.equal.len() < MAX_CACHE_ENTRIES {
-            self.equal.insert(key, result);
+        if self.equal.len() >= MAX_CACHE_ENTRIES {
+            self.equal.clear();
         }
+        self.equal.insert(key, result);
         Ok(result)
     }
 
@@ -1409,6 +1779,16 @@ impl<'a> Checker<'a> {
 
             if self.try_structural_or_eta_eq(&a, &b)? {
                 return Ok(true);
+            }
+
+            // GMP-style literal arithmetic on verified `Nat.*` primitives.
+            if let Some(r) = self.reduce_nat_app(&a)? {
+                a = self.whnf_core(&r)?;
+                continue;
+            }
+            if let Some(r) = self.reduce_nat_app(&b)? {
+                b = self.whnf_core(&r)?;
+                continue;
             }
 
             // Lazy delta unfolding by height
@@ -1492,8 +1872,11 @@ impl<'a> Checker<'a> {
                 level_eq(l1, l2, &mut self.level_fuel, self.line_no)
             }
             (ExprNode::NatVal(n1), ExprNode::NatVal(n2)) => Ok(n1 == n2),
-            (ExprNode::NatVal(n), _) => self.nat_val_eq(*n, b),
-            (_, ExprNode::NatVal(n)) => self.nat_val_eq(*n, a),
+            (ExprNode::StrVal(s1), ExprNode::StrVal(s2)) => Ok(s1 == s2),
+            (ExprNode::StrVal(sv), _) => self.str_val_eq(sv, b),
+            (_, ExprNode::StrVal(sv)) => self.str_val_eq(sv, a),
+            (ExprNode::NatVal(n), _) => self.nat_val_eq(n, b),
+            (_, ExprNode::NatVal(n)) => self.nat_val_eq(n, a),
             (ExprNode::FVar(i1), ExprNode::FVar(i2)) => Ok(i1 == i2),
             (ExprNode::Const(d1, u1), ExprNode::Const(d2, u2))
                 if d1 == d2 && u1.len() == u2.len() =>
@@ -1590,8 +1973,295 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn nat_val_eq(&mut self, n: u64, other: &Expr) -> Result<bool, KernelErr> {
-        if n == 0 {
+    fn nat_lit(&mut self, e: &Expr) -> Result<Option<BigNat>, KernelErr> {
+        let mut cur = e.clone();
+        loop {
+            let w = self.whnf_core(&cur)?;
+            match w.as_ref() {
+                ExprNode::NatVal(n) => return Ok(Some(n.clone())),
+                ExprNode::Const(d, _) if Some(*d) == self.env.nat_zero_id => {
+                    return Ok(Some(BigNat::zero()));
+                }
+                ExprNode::Const(d, us) => {
+                    if self.env.nat_ops.contains_key(d) {
+                        return Ok(None);
+                    }
+                    if let Some(DeclKind::Def {
+                        value,
+                        is_opaque: false,
+                        ..
+                    }) = self.env.decls.get(*d).map(|decl| &decl.kind)
+                    {
+                        cur = subst_level_params(value, us);
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                ExprNode::App(_, _) => {
+                    let mut args = Vec::new();
+                    let head = collect_app_spine(&w, &mut args);
+                    let ExprNode::Const(did, us) = head.as_ref() else {
+                        return Ok(None);
+                    };
+                    if self.env.nat_succ_id == Some(*did) && args.len() == 1 {
+                        let Some(n) = self.nat_lit(args[0])? else {
+                            return Ok(None);
+                        };
+                        let next = n.add(&BigNat::from_u64(1), MAX_LIMBS_CAP).map_err(|reason| {
+                            decline(self.line_no, reason, "Nat.succ literal overflow")
+                        })?;
+                        return Ok(Some(next));
+                    }
+                    if self.env.nat_ops.contains_key(did) {
+                        let Some(r) = self.reduce_nat_app(&w)? else {
+                            return Ok(None);
+                        };
+                        cur = r;
+                        continue;
+                    }
+                    if let Some(DeclKind::Def {
+                        value,
+                        is_opaque: false,
+                        ..
+                    }) = self.env.decls.get(*did).map(|decl| &decl.kind)
+                    {
+                        let body = subst_level_params(value, us);
+                        let owned_args: Vec<Expr> = args.into_iter().cloned().collect();
+                        cur = mk_app_spine(body, &owned_args);
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// Reduce `Nat.op lit lit` for a digest-verified primitive to a literal
+    /// (or `Bool.true`/`Bool.false`). Returns `None` when not applicable.
+    fn reduce_nat_app(&mut self, e: &Expr) -> Result<Option<Expr>, KernelErr> {
+        if self.env.nat_ops.is_empty() {
+            return Ok(None);
+        }
+        let mut args = Vec::new();
+        let head = collect_app_spine(e, &mut args);
+        let ExprNode::Const(did, _) = head.as_ref() else {
+            return Ok(None);
+        };
+        let Some(&op) = self.env.nat_ops.get(did) else {
+            return Ok(None);
+        };
+        if args.len() != op.arity() {
+            return Ok(None);
+        }
+        let args: Vec<Expr> = args.into_iter().cloned().collect();
+        let Some(x) = self.nat_lit(&args[0])? else {
+            return Ok(None);
+        };
+        let y = if op.arity() == 2 {
+            match self.nat_lit(&args[1])? {
+                Some(y) => y,
+                None => return Ok(None),
+            }
+        } else {
+            BigNat::zero()
+        };
+        let ln = self.line_no;
+        let over = |reason| decline(ln, reason, "Nat literal arithmetic exceeds limb budget");
+        let lit = |n: BigNat| Some(Rc::new(ExprNode::NatVal(n)));
+        const MAX_SHIFT_POW: u64 = 1 << 24;
+        let out: Option<Expr> = match op {
+            NatOp::Add => lit(x.add(&y, MAX_LIMBS_CAP).map_err(over)?),
+            NatOp::Sub => lit(x.sub_trunc(&y)),
+            NatOp::Mul => lit(x.mul(&y, MAX_LIMBS_CAP).map_err(over)?),
+            NatOp::Div => {
+                if y.is_zero() {
+                    lit(BigNat::zero())
+                } else {
+                    lit(x.div_rem(&y, MAX_LIMBS_CAP).map_err(over)?.0)
+                }
+            }
+            NatOp::Mod => {
+                if y.is_zero() {
+                    lit(x)
+                } else {
+                    lit(x.div_rem(&y, MAX_LIMBS_CAP).map_err(over)?.1)
+                }
+            }
+            NatOp::Gcd => lit(x.gcd(&y, MAX_LIMBS_CAP).map_err(over)?),
+            NatOp::Land => lit(x.bit_and(&y)),
+            NatOp::Lor => lit(x.bit_or(&y)),
+            NatOp::Xor => lit(x.bit_xor(&y)),
+            NatOp::Beq | NatOp::Ble => {
+                let ord = x.cmp_nat(&y);
+                let truth = if op == NatOp::Beq {
+                    ord == std::cmp::Ordering::Equal
+                } else {
+                    ord != std::cmp::Ordering::Greater
+                };
+                let name = if truth { "Bool.true" } else { "Bool.false" };
+                match self.env.name_to_id.get(name) {
+                    Some(&id) if matches!(self.env.decls[id].kind, DeclKind::Ctor(_)) => {
+                        Some(Rc::new(ExprNode::Const(id, Vec::new())))
+                    }
+                    _ => None,
+                }
+            }
+            NatOp::Shl => match y.to_u64() {
+                Some(b) if b <= MAX_SHIFT_POW => {
+                    if x.is_zero() {
+                        lit(x)
+                    } else {
+                        lit(x.shl(b as u32, MAX_LIMBS_CAP).map_err(over)?)
+                    }
+                }
+                _ => None,
+            },
+            NatOp::Shr => match y.to_u64() {
+                Some(b) if b <= u64::from(u32::MAX) => lit(x.shr(b as u32)),
+                _ => lit(BigNat::zero()),
+            },
+            NatOp::Pow => match y.to_u64() {
+                Some(b) if b <= MAX_SHIFT_POW => lit(x.pow(&y, MAX_LIMBS_CAP).map_err(over)?),
+                _ => None,
+            },
+            NatOp::Log2 => {
+                if x.is_zero() {
+                    lit(x)
+                } else {
+                    lit(BigNat::from_u64(u64::from(x.bit_len()) - 1))
+                }
+            }
+        };
+        Ok(out)
+    }
+
+    /// `strVal` vs a non-literal term: only a constructor application can be
+    /// definitionally equal without further delta unfolding (the lazy-delta
+    /// loop unfolds anything else and retries).
+    fn str_val_eq(&mut self, sv: &Rc<str>, other: &Expr) -> Result<bool, KernelErr> {
+        let mut oargs = Vec::new();
+        let ohead = collect_app_spine(other, &mut oargs);
+        let is_ctor = match ohead.as_ref() {
+            ExprNode::Const(d, _) => matches!(self.env.decls[*d].kind, DeclKind::Ctor(_)),
+            _ => false,
+        };
+        if !is_ctor {
+            return Ok(false);
+        }
+        let ex = self.str_expand(sv)?;
+        let wex = self.whnf(&ex)?;
+        if matches!(wex.as_ref(), ExprNode::StrVal(_)) {
+            return Ok(false);
+        }
+        self.def_eq(&wex, other)
+    }
+
+    /// Validate (once per checker) every declaration a string literal
+    /// depends on. Fail-closed: never synthesizes unchecked constants.
+    fn str_prims(&mut self) -> Result<StrPrims, KernelErr> {
+        if let Some(p) = &self.str_prims {
+            return Ok(p.clone());
+        }
+        if !self.env.str_lit {
+            return Err(decline(
+                self.line_no,
+                InconclusiveReason::Unsupported,
+                "string literal used without --enable-str-lit",
+            ));
+        }
+        let ln = self.line_no;
+        let miss = |what: &str| {
+            reject(ln, format!("string literal requires verified declaration '{}'", what))
+        };
+        let lookup = |name: &str| -> Result<usize, KernelErr> {
+            self.env.name_to_id.get(name).copied().ok_or_else(|| miss(name))
+        };
+        let string = lookup("String")?;
+        let char_id = lookup("Char")?;
+        let list = lookup("List")?;
+        let nil = lookup("List.nil")?;
+        let cons = lookup("List.cons")?;
+        let of_nat = lookup("Char.ofNat")?;
+        let of_list = lookup("String.ofList")?;
+        let nat = self.env.nat_id.ok_or_else(|| miss("Nat"))?;
+        let ty1 = sort(Level::succ(Level::zero()));
+        let p0 = Rc::new(Level::Param(0));
+        let tu = sort(Level::succ(p0.clone()));
+        let d = &self.env.decls;
+        let is_ind = |id: usize| matches!(d[id].kind, DeclKind::Inductive(_));
+        let bad = |what: &str| reject(ln, format!("malformed '{}' for string literal support", what));
+        let c_string = constant(string, &[]);
+        let c_char = constant(char_id, &[]);
+        let list_of = |arg: Expr| Rc::new(ExprNode::App(constant(list, std::slice::from_ref(&p0)), arg));
+        if !is_ind(string) || d[string].ty != ty1 {
+            return Err(bad("String"));
+        }
+        if !is_ind(char_id) || d[char_id].ty != ty1 {
+            return Err(bad("Char"));
+        }
+        if !is_ind(list) || d[list].nparams != 1 || d[list].ty != pi(tu.clone(), tu.clone()) {
+            return Err(bad("List"));
+        }
+        let nil_ok = matches!(&d[nil].kind, DeclKind::Ctor(ci) if ci.ind_id == list)
+            && d[nil].ty == pi(tu.clone(), list_of(bv(0)));
+        if !nil_ok {
+            return Err(bad("List.nil"));
+        }
+        let cons_ok = matches!(&d[cons].kind, DeclKind::Ctor(ci) if ci.ind_id == list)
+            && d[cons].ty
+                == pi(tu.clone(), pi(bv(0), pi(list_of(bv(1)), list_of(bv(2)))));
+        if !cons_ok {
+            return Err(bad("List.cons"));
+        }
+        let of_nat_ok = matches!(d[of_nat].kind, DeclKind::Def { .. })
+            && d[of_nat].nparams == 0
+            && d[of_nat].ty == pi(constant(nat, &[]), c_char.clone());
+        if !of_nat_ok {
+            return Err(bad("Char.ofNat"));
+        }
+        let of_list_ok = matches!(d[of_list].kind, DeclKind::Def { .. })
+            && d[of_list].nparams == 0
+            && d[of_list].ty
+                == pi(
+                    Rc::new(ExprNode::App(constant(list, &[Level::zero()]), c_char)),
+                    c_string,
+                );
+        if !of_list_ok {
+            return Err(bad("String.ofList"));
+        }
+        let p = StrPrims {
+            string,
+            char_id,
+            nil,
+            cons,
+            of_nat,
+            of_list,
+        };
+        self.str_prims = Some(p.clone());
+        Ok(p)
+    }
+
+    /// `String.ofList [Char.ofNat c0, ...]` (Lean 4.37 string literal form).
+    fn str_expand(&mut self, s: &str) -> Result<Expr, KernelErr> {
+        let p = self.str_prims()?;
+        let zero = [Level::zero()];
+        let c_char = constant(p.char_id, &[]);
+        let mut list = Rc::new(ExprNode::App(constant(p.nil, &zero), c_char.clone()));
+        for ch in s.chars().rev() {
+            let n = Rc::new(ExprNode::NatVal(BigNat::from_u64(ch as u64)));
+            let c = Rc::new(ExprNode::App(constant(p.of_nat, &[]), n));
+            let cons = Rc::new(ExprNode::App(
+                Rc::new(ExprNode::App(constant(p.cons, &zero), c_char.clone())),
+                c,
+            ));
+            list = Rc::new(ExprNode::App(cons, list));
+        }
+        Ok(Rc::new(ExprNode::App(constant(p.of_list, &[]), list)))
+    }
+
+    fn nat_val_eq(&mut self, n: &BigNat, other: &Expr) -> Result<bool, KernelErr> {
+        if n.is_zero() {
             if let ExprNode::Const(did, _) = other.as_ref() {
                 if Some(*did) == self.env.nat_zero_id {
                     return Ok(true);
@@ -1600,7 +2270,8 @@ impl<'a> Checker<'a> {
         } else if let ExprNode::App(f, arg) = other.as_ref() {
             if let ExprNode::Const(did, _) = f.as_ref() {
                 if Some(*did) == self.env.nat_succ_id {
-                    return self.def_eq(&Rc::new(ExprNode::NatVal(n - 1)), arg);
+                    let pred = n.sub_trunc(&BigNat::from_u64(1));
+                    return self.def_eq(&Rc::new(ExprNode::NatVal(pred)), arg);
                 }
             }
         }
@@ -1896,12 +2567,17 @@ pub fn verify_def_or_thm(
             is_opaque: def.is_opaque,
         }
     };
-    Ok(env.add_decl(Decl {
+    let is_def = !def.is_thm;
+    let id = env.add_decl(Decl {
         name: def.name,
         nparams: def.nparams,
         ty: def.ty,
         kind,
-    }))
+    });
+    if is_def {
+        env.note_possible_nat_prim(id);
+    }
+    Ok(id)
 }
 
 pub struct PendingCtor {
@@ -1920,13 +2596,14 @@ pub struct PendingRec {
     pub name: String,
     pub nparams: usize,
     pub ty: Expr,
+    pub num_indices: Option<usize>,
     pub num_motives: usize,
     pub num_minors: usize,
     pub is_k: bool,
     pub rules: Vec<PendingRecRule>,
 }
 
-pub struct PendingInductive {
+pub struct PendingIndType {
     pub name: String,
     pub nparams: usize,
     pub ty: Expr,
@@ -1934,40 +2611,400 @@ pub struct PendingInductive {
     pub num_indices: usize,
     pub allows_large_elim: bool,
     pub ctors: Vec<PendingCtor>,
+}
+
+pub struct PendingMutualInductive {
+    pub types: Vec<PendingIndType>,
     pub recs: Vec<PendingRec>,
 }
 
-pub fn verify_inductive(
-    env: &mut KernelEnv,
-    ind: PendingInductive,
+pub struct VerifiedInductiveGroup {
+    pub ind_ids: Vec<usize>,
+    pub ctor_ids: Vec<usize>,
+    pub rec_ids: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct AuxNestedType {
+    container_id: usize,
+    container_us: Vec<Rc<Level>>,
+    closed_params: Vec<Expr>,
+    num_indices: usize,
+}
+
+#[derive(Clone)]
+struct AuxInst {
+    container_id: usize,
+    c_us: Vec<Rc<Level>>,
+    c_params: Vec<Expr>,
+    num_indices: usize,
+    family_at_params: Expr,
+}
+
+fn has_fvars(e: &Expr) -> bool {
+    match e.as_ref() {
+        ExprNode::FVar(_) => true,
+        ExprNode::BVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::NatVal(_) | ExprNode::StrVal(_) => {
+            false
+        }
+        ExprNode::App(f, a) => has_fvars(f) || has_fvars(a),
+        ExprNode::Lam(t, b) | ExprNode::Pi(t, b) => has_fvars(t) || has_fvars(b),
+        ExprNode::Let(t, v, b) => has_fvars(t) || has_fvars(v) || has_fvars(b),
+        ExprNode::Proj(_, _, s) => has_fvars(s),
+    }
+}
+
+fn instantiate_aux(
+    aux: &AuxNestedType,
+    ind_levels: &[Rc<Level>],
+    params: &[Expr],
     line_no: usize,
-) -> Result<(usize, Vec<usize>, Vec<usize>), KernelErr> {
-    let PendingInductive {
-        name,
-        nparams,
-        ty,
-        num_params,
-        num_indices,
-        allows_large_elim,
-        ctors,
-        recs,
-    } = ind;
-    if has_loose_bvars(&ty, 0) {
-        return Err(reject(line_no, "inductive type has loose bound variables"));
+) -> Result<AuxInst, KernelErr> {
+    let c_us: Vec<Rc<Level>> = aux
+        .container_us
+        .iter()
+        .map(|l| Level::subst_params(l, ind_levels))
+        .collect();
+    let mut c_params = Vec::with_capacity(aux.closed_params.len());
+    for cp in &aux.closed_params {
+        let mut cur = subst_level_params(cp, ind_levels);
+        for p in params {
+            let ExprNode::Lam(_, body) = cur.as_ref() else {
+                return Err(reject(line_no, "malformed closed auxiliary parameter"));
+            };
+            cur = instantiate(body, p);
+        }
+        c_params.push(cur);
+    }
+    let head = Rc::new(ExprNode::Const(aux.container_id, c_us.clone()));
+    let family_at_params = mk_app_spine(head, &c_params);
+    Ok(AuxInst {
+        container_id: aux.container_id,
+        c_us,
+        c_params,
+        num_indices: aux.num_indices,
+        family_at_params,
+    })
+}
+
+fn record_nested_in_expr(
+    chk: &mut Checker,
+    ind_ids: &[usize],
+    param_tel: &Telescope,
+    e: &Expr,
+    aux_types: &mut Vec<AuxNestedType>,
+    line_no: usize,
+) -> Result<(), KernelErr> {
+    if !contains_any_const(e, ind_ids) {
+        return Ok(());
+    }
+    let mut cur = chk.whnf(e)?;
+    let mut pushed = 0usize;
+    while let ExprNode::Pi(dom, body) = cur.as_ref() {
+        let fid = chk.push_local(dom.clone(), None);
+        pushed += 1;
+        cur = chk.whnf(&instantiate(body, &Rc::new(ExprNode::FVar(fid))))?;
+    }
+    let mut args = Vec::new();
+    let head = collect_app_spine(&cur, &mut args);
+    if let ExprNode::Const(c_id, c_us) = head.as_ref() {
+        if !ind_ids.contains(c_id) {
+            if let DeclKind::Inductive(info) = &chk.env.decls[*c_id].kind {
+                let c_np = info.num_params;
+                let c_ni = info.num_indices;
+                if args.len() == c_np + c_ni
+                    && args[..c_np].iter().any(|a| contains_any_const(a, ind_ids))
+                {
+                    let mut closed_params = Vec::with_capacity(c_np);
+                    for a in &args[..c_np] {
+                        let closed = close_schema(param_tel, (*a).clone(), true);
+                        if has_fvars(&closed) {
+                            for _ in 0..pushed {
+                                chk.pop_local();
+                            }
+                            return Err(decline(
+                                line_no,
+                                InconclusiveReason::Unsupported,
+                                "nested inductive parameter depends on local binder",
+                            ));
+                        }
+                        closed_params.push(closed);
+                    }
+                    let already = aux_types.iter().any(|existing| {
+                        existing.container_id == *c_id
+                            && existing.container_us.len() == c_us.len()
+                            && existing.closed_params.len() == closed_params.len()
+                            && existing
+                                .container_us
+                                .iter()
+                                .zip(c_us.iter())
+                                .all(|(u1, u2)| {
+                                    level_eq(u1, u2, &mut chk.level_fuel, line_no).unwrap_or(false)
+                                })
+                            && existing
+                                .closed_params
+                                .iter()
+                                .zip(closed_params.iter())
+                                .all(|(p1, p2)| p1 == p2 || chk.def_eq(p1, p2).unwrap_or(false))
+                    });
+                    if !already {
+                        aux_types.push(AuxNestedType {
+                            container_id: *c_id,
+                            container_us: c_us.clone(),
+                            closed_params,
+                            num_indices: c_ni,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..pushed {
+        chk.pop_local();
+    }
+    Ok(())
+}
+
+fn collect_aux_nested_types(
+    env: &KernelEnv,
+    ind_ids: &[usize],
+    ctor_ids_by_type: &[Vec<usize>],
+    num_params: usize,
+    nparams: usize,
+    line_no: usize,
+) -> Result<Vec<AuxNestedType>, KernelErr> {
+    let mut aux_types: Vec<AuxNestedType> = Vec::new();
+    for ctors in ctor_ids_by_type {
+        for &cid in ctors {
+            let (ctor_ty, nfields) = {
+                let cd = &env.decls[cid];
+                let DeclKind::Ctor(ci) = &cd.kind else {
+                    unreachable!()
+                };
+                (cd.ty.clone(), ci.num_fields)
+            };
+            let mut chk = Checker::new(env, line_no);
+            let mut cur = ctor_ty;
+            let mut param_tel: Telescope = Vec::new();
+            for _ in 0..num_params {
+                let w = chk.whnf(&cur)?;
+                let ExprNode::Pi(dom, body) = w.as_ref() else {
+                    return Err(reject(line_no, "missing constructor parameter"));
+                };
+                let fid = chk.push_local(dom.clone(), None);
+                param_tel.push((fid, dom.clone()));
+                cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+            }
+            for _ in 0..nfields {
+                let w = chk.whnf(&cur)?;
+                let ExprNode::Pi(dom, body) = w.as_ref() else {
+                    return Err(reject(line_no, "missing constructor field"));
+                };
+                record_nested_in_expr(&mut chk, ind_ids, &param_tel, dom, &mut aux_types, line_no)?;
+                let fid = chk.push_local(dom.clone(), None);
+                cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+            }
+        }
+    }
+    let ind_levels: Vec<Rc<Level>> = (0..nparams).map(Level::param).collect();
+    let mut idx = 0usize;
+    while idx < aux_types.len() {
+        if aux_types.len() > 256 {
+            return Err(decline(
+                line_no,
+                InconclusiveReason::StepBudgetExceeded,
+                "too many auxiliary nested inductive types",
+            ));
+        }
+        let aux = aux_types[idx].clone();
+        let mut chk = Checker::new(env, line_no);
+        let mut family_0 = env.decls[ind_ids[0]].ty.clone();
+        let mut param_tel: Telescope = Vec::new();
+        let mut params: Vec<Expr> = Vec::new();
+        for _ in 0..num_params {
+            let w = chk.whnf(&family_0)?;
+            let ExprNode::Pi(dom, body) = w.as_ref() else {
+                return Err(reject(line_no, "missing inductive parameter"));
+            };
+            let fid = chk.push_local(dom.clone(), None);
+            let fv = Rc::new(ExprNode::FVar(fid));
+            param_tel.push((fid, dom.clone()));
+            params.push(fv.clone());
+            family_0 = instantiate(body, &fv);
+        }
+        let inst = instantiate_aux(&aux, &ind_levels, &params, line_no)?;
+        let ctors = match &env.decls[inst.container_id].kind {
+            DeclKind::Inductive(info) => info.ctors.clone(),
+            _ => unreachable!(),
+        };
+        for cid in ctors {
+            let (ctor_ty, nfields) = {
+                let cd = &env.decls[cid];
+                let DeclKind::Ctor(ci) = &cd.kind else {
+                    unreachable!()
+                };
+                (cd.ty.clone(), ci.num_fields)
+            };
+            let mut cur = subst_level_params(&ctor_ty, &inst.c_us);
+            for p_val in &inst.c_params {
+                let w = chk.whnf(&cur)?;
+                let ExprNode::Pi(_, body) = w.as_ref() else {
+                    return Err(reject(line_no, "nested container constructor missing param"));
+                };
+                cur = instantiate(body, p_val);
+            }
+            let mut pushed = 0usize;
+            for _ in 0..nfields {
+                let w = chk.whnf(&cur)?;
+                let ExprNode::Pi(dom, body) = w.as_ref() else {
+                    for _ in 0..pushed {
+                        chk.pop_local();
+                    }
+                    return Err(reject(line_no, "nested container constructor missing field"));
+                };
+                record_nested_in_expr(&mut chk, ind_ids, &param_tel, dom, &mut aux_types, line_no)?;
+                let fid = chk.push_local(dom.clone(), None);
+                pushed += 1;
+                cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+            }
+            for _ in 0..pushed {
+                chk.pop_local();
+            }
+        }
+        idx += 1;
+    }
+    Ok(aux_types)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_rec_target(
+    env: &KernelEnv,
+    ty: &Expr,
+    ind_ids: &[usize],
+    aux_types: &[AuxNestedType],
+    num_params: usize,
+    rec_nparams: usize,
+    ind_nparams: usize,
+    line_no: usize,
+) -> Result<usize, KernelErr> {
+    if ind_ids.len() == 1 && aux_types.is_empty() {
+        return Ok(0);
+    }
+    let mut chk = Checker::new(env, line_no);
+    let mut cur = ty.clone();
+    let mut params = Vec::with_capacity(num_params);
+    let mut last_dom: Option<Expr> = None;
+    let mut binder_idx = 0usize;
+    loop {
+        let w = chk.whnf(&cur)?;
+        match w.as_ref() {
+            ExprNode::Pi(dom, body) => {
+                last_dom = Some(dom.clone());
+                let fid = chk.push_local(dom.clone(), None);
+                let fv = Rc::new(ExprNode::FVar(fid));
+                if binder_idx < num_params {
+                    params.push(fv.clone());
+                }
+                binder_idx += 1;
+                cur = instantiate(body, &fv);
+            }
+            _ => break,
+        }
+    }
+    let major_dom = last_dom.ok_or_else(|| reject(line_no, "recursor type has no binders"))?;
+    let wdom = chk.whnf(&major_dom)?;
+    let mut args = Vec::new();
+    let head = collect_app_spine(&wdom, &mut args);
+    if let ExprNode::Const(d, _) = head.as_ref() {
+        if let Some(pos) = ind_ids.iter().position(|&id| id == *d) {
+            return Ok(pos);
+        }
+        let extra = rec_nparams.saturating_sub(ind_nparams);
+        let ind_levels: Vec<Rc<Level>> = (extra..rec_nparams).map(Level::param).collect();
+        for (a_idx, aux) in aux_types.iter().enumerate() {
+            if *d == aux.container_id {
+                let inst = instantiate_aux(aux, &ind_levels, &params, line_no)?;
+                if args.len() == inst.c_params.len() + inst.num_indices {
+                    let mut match_ok = true;
+                    for (a, b) in args[..inst.c_params.len()].iter().zip(inst.c_params.iter()) {
+                        if !chk.def_eq(a, b)? {
+                            match_ok = false;
+                            break;
+                        }
+                    }
+                    if match_ok {
+                        return Ok(ind_ids.len() + a_idx);
+                    }
+                }
+            }
+        }
+    }
+    Err(reject(
+        line_no,
+        "recursor major premise does not match any inductive in mutual group",
+    ))
+}
+
+pub fn verify_inductive_group(
+    env: &mut KernelEnv,
+    group: PendingMutualInductive,
+    line_no: usize,
+) -> Result<VerifiedInductiveGroup, KernelErr> {
+    let PendingMutualInductive { types, recs } = group;
+    if types.is_empty() {
+        return Err(reject(line_no, "inductive group has no types"));
+    }
+    let m = types.len();
+    let nparams = types[0].nparams;
+    let num_params = types[0].num_params;
+
+    for t in &types {
+        if has_loose_bvars(&t.ty, 0) {
+            return Err(reject(line_no, "inductive type has loose bound variables"));
+        }
+        if t.nparams != nparams || t.num_params != num_params {
+            return Err(reject(
+                line_no,
+                "mutual inductive types disagree on levelParams or numParams",
+            ));
+        }
     }
 
-    // 1. Type-check inductive type and extract parameter fvars + result Sort(ind_level)
-    let ind_level = {
+    // 1. Type-check every inductive type in the group, verify shared parameter
+    //    binders are definitionally equal, and verify all result sorts agree.
+    let mut ind_levels: Vec<Rc<Level>> = Vec::with_capacity(m);
+    for (j, t) in types.iter().enumerate() {
         let mut chk = Checker::new(env, line_no);
-        let ty_ty = chk.infer_type(&ty)?;
+        let ty_ty = chk.infer_type(&t.ty)?;
         let _ = chk.ensure_sort(&ty_ty)?;
-        let mut cur = ty.clone();
+        let mut cur = t.ty.clone();
+        let mut base = types[0].ty.clone();
         for _ in 0..num_params {
             let w = chk.whnf(&cur)?;
             match w.as_ref() {
                 ExprNode::Pi(dom, body) => {
-                    let fid = chk.push_local(dom.clone(), None);
-                    cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+                    if j > 0 {
+                        let wb = chk.whnf(&base)?;
+                        let ExprNode::Pi(bdom, bbody) = wb.as_ref() else {
+                            return Err(reject(
+                                line_no,
+                                "mutual inductive base type missing parameter",
+                            ));
+                        };
+                        if !chk.def_eq(dom, bdom)? {
+                            return Err(reject(
+                                line_no,
+                                "mutual inductive types disagree on parameter types",
+                            ));
+                        }
+                        let fid = chk.push_local(dom.clone(), None);
+                        let fv = Rc::new(ExprNode::FVar(fid));
+                        base = instantiate(bbody, &fv);
+                        cur = instantiate(body, &fv);
+                    } else {
+                        let fid = chk.push_local(dom.clone(), None);
+                        cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+                    }
                 }
                 _ => {
                     return Err(reject(
@@ -1977,7 +3014,7 @@ pub fn verify_inductive(
                 }
             }
         }
-        for _ in 0..num_indices {
+        for _ in 0..t.num_indices {
             let w = chk.whnf(&cur)?;
             match w.as_ref() {
                 ExprNode::Pi(dom, body) => {
@@ -1993,193 +3030,260 @@ pub fn verify_inductive(
             }
         }
         let w = chk.whnf(&cur)?;
-        match w.as_ref() {
+        let lv = match w.as_ref() {
             ExprNode::Sort(l) => l.clone(),
             _ => return Err(reject(line_no, "inductive type does not end in a Sort")),
+        };
+        if j > 0 {
+            let mut fuel = INIT_LEVEL_FUEL;
+            if !level_eq(&lv, &ind_levels[0], &mut fuel, line_no)? {
+                return Err(reject(
+                    line_no,
+                    "mutual inductive types live in different universe levels",
+                ));
+            }
         }
-    };
+        ind_levels.push(lv);
+    }
+
+    let ind_level = ind_levels[0].clone();
     let is_prop = ind_level.is_zero();
 
-    if !is_prop && ctors.len() > 1 {
+    if !is_prop && (m > 1 || types[0].ctors.len() > 1) {
         let mut fuel = INIT_LEVEL_FUEL;
         if !level_leq(&Level::succ(Level::zero()), &ind_level, &mut fuel, line_no)? {
             return Err(decline(
                 line_no,
                 InconclusiveReason::Unsupported,
-                "multi-constructor universe-polymorphic family can specialize to Prop",
+                "multi-constructor or mutual universe-polymorphic family can specialize to Prop",
             ));
         }
     }
 
-    // Register inductive provisionally so constructors can reference it
-    let ind_id = env.add_decl(Decl {
-        name: name.clone(),
-        nparams,
-        ty: ty.clone(),
-        kind: DeclKind::Inductive(IndInfo {
-            is_structure: false,
-            num_params,
-            is_prop,
-            ctors: Vec::new(),
-        }),
-    });
+    if is_prop && m > 1 && types.iter().any(|t| t.allows_large_elim) {
+        return Err(reject(
+            line_no,
+            "mutual Prop inductive cannot claim allowsLargeElim",
+        ));
+    }
 
-    // 2. Check each constructor
-    let mut ctor_ids = Vec::with_capacity(ctors.len());
-    let mut is_structure = num_indices == 0 && ctors.len() == 1;
-    let mut single_ctor_all_fields_prop_or_index = true;
-
-    for c in ctors.into_iter() {
-        if has_loose_bvars(&c.ty, 0) {
-            return Err(reject(
-                line_no,
-                "constructor type has loose bound variables",
-            ));
-        }
-        let mut chk = Checker::new(env, line_no);
-        let cty_ty = chk.infer_type(&c.ty)?;
-        let _ = chk.ensure_sort(&cty_ty)?;
-
-        let mut cur = c.ty.clone();
-        let mut family = ty.clone();
-        let mut param_fvars = Vec::new();
-        for _ in 0..num_params {
-            let w = chk.whnf(&cur)?;
-            match w.as_ref() {
-                ExprNode::Pi(dom, body) => {
-                    let expected = chk.whnf(&family)?;
-                    let ExprNode::Pi(expected_dom, expected_body) = expected.as_ref() else {
-                        return Err(reject(line_no, "missing inductive parameter"));
-                    };
-                    if contains_const(dom, ind_id) || !chk.def_eq(dom, expected_dom)? {
-                        return Err(reject(
-                            line_no,
-                            "constructor parameter differs from inductive parameter",
-                        ));
-                    }
-                    let fid = chk.push_local(dom.clone(), None);
-                    let fv = Rc::new(ExprNode::FVar(fid));
-                    family = instantiate(expected_body, &fv);
-                    param_fvars.push(fv.clone());
-                    cur = instantiate(body, &fv);
-                }
-                _ => {
-                    return Err(reject(
-                        line_no,
-                        format!("constructor '{}' has fewer binders than numParams", c.name),
-                    ))
-                }
-            }
-        }
-
-        let mut field_fids = Vec::new();
-        let mut field_is_prop = Vec::new();
-        for _ in 0..c.num_fields {
-            let w = chk.whnf(&cur)?;
-            match w.as_ref() {
-                ExprNode::Pi(dom, body) => {
-                    is_structure &= !contains_const(dom, ind_id);
-                    // Check strict positivity of ind_id in dom
-                    check_strict_positivity(&mut chk, ind_id, dom, line_no)?;
-
-                    // Check field universe fits in ind_level (unless inductive is in Prop)
-                    let f_sort_expr = chk.infer_type(dom)?;
-                    let f_level = chk.ensure_sort(&f_sort_expr)?;
-                    field_is_prop.push(f_level.is_zero());
-                    if !is_prop && !level_leq(&f_level, &ind_level, &mut chk.level_fuel, line_no)? {
-                        return Err(reject(
-                            line_no,
-                            format!(
-                                "constructor '{}' field universe is larger than inductive universe",
-                                c.name
-                            ),
-                        ));
-                    }
-
-                    let fid = chk.push_local(dom.clone(), None);
-                    field_fids.push(fid);
-                    cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
-                }
-                _ => {
-                    return Err(reject(
-                        line_no,
-                        format!("constructor '{}' has fewer binders than numFields", c.name),
-                    ))
-                }
-            }
-        }
-
-        // Return type must be `Ind params indices`
-        let wret = chk.whnf(&cur)?;
-        let mut ret_args = Vec::new();
-        let ret_head = collect_app_spine(&wret, &mut ret_args);
-        match ret_head.as_ref() {
-            ExprNode::Const(d, us) if *d == ind_id => {
-                if us.len() != nparams {
-                    return Err(reject(line_no, "constructor return type wrong level arity"));
-                }
-                for (i, u) in us.iter().enumerate() {
-                    if !level_eq(u, &Level::param(i), &mut chk.level_fuel, line_no)? {
-                        return Err(reject(
-                            line_no,
-                            "constructor return type universe params mismatch",
-                        ));
-                    }
-                }
-            }
-            _ => {
-                return Err(reject(
-                    line_no,
-                    format!(
-                        "constructor '{}' does not return inductive '{}'",
-                        c.name, name
-                    ),
-                ))
-            }
-        }
-        if ret_args.len() != num_params + num_indices {
-            return Err(reject(
-                line_no,
-                format!("constructor '{}' return type wrong argument count", c.name),
-            ));
-        }
-        for (p, pf) in param_fvars.iter().enumerate() {
-            if !chk.def_eq(ret_args[p], pf)? {
-                return Err(reject(
-                    line_no,
-                    format!("constructor '{}' return type param mismatch", c.name),
-                ));
-            }
-        }
-
-        // For 1-ctor Prop large elimination: every non-Prop field must appear in an index
-        for (idx_f, &fid) in field_fids.iter().enumerate() {
-            if !field_is_prop[idx_f] {
-                let in_index = ret_args[num_params..]
-                    .iter()
-                    .any(|index| matches!(index.as_ref(), ExprNode::FVar(i) if *i == fid));
-                if !in_index {
-                    single_ctor_all_fields_prop_or_index = false;
-                }
-            }
-        }
-
-        let cid = env.add_decl(Decl {
-            name: c.name,
+    // Register all m inductives provisionally so constructors across the mutual
+    // group can reference any type in `ind_ids`.
+    let mut ind_ids: Vec<usize> = Vec::with_capacity(m);
+    let mut group_nis: Vec<usize> = Vec::with_capacity(m);
+    for t in &types {
+        group_nis.push(t.num_indices);
+        let id = env.add_decl(Decl {
+            name: t.name.clone(),
             nparams,
-            ty: c.ty,
-            kind: DeclKind::Ctor(CtorInfo {
-                ind_id,
+            ty: t.ty.clone(),
+            kind: DeclKind::Inductive(IndInfo {
+                is_structure: false,
                 num_params,
-                num_fields: c.num_fields,
+                num_indices: t.num_indices,
+                is_prop,
+                ctors: Vec::new(),
             }),
         });
-        ctor_ids.push(cid);
+        ind_ids.push(id);
     }
 
-    // 3. Large elimination check for Prop inductives
-    if is_prop && allows_large_elim {
-        let valid_large = match ctor_ids.len() {
+    // 2. Check each constructor of each inductive type in the mutual group.
+    let mut flat_ctor_ids: Vec<usize> = Vec::new();
+    let mut ctor_ids_by_type: Vec<Vec<usize>> = Vec::with_capacity(m);
+    let mut is_structure_0 = m == 1 && types[0].num_indices == 0 && types[0].ctors.len() == 1;
+    let mut single_ctor_all_fields_prop_or_index = true;
+
+    let type_names: Vec<String> = types.iter().map(|t| t.name.clone()).collect();
+    let type_tys: Vec<Expr> = types.iter().map(|t| t.ty.clone()).collect();
+    let type_allows_large: Vec<bool> = types.iter().map(|t| t.allows_large_elim).collect();
+
+    for (j, t) in types.into_iter().enumerate() {
+        let ind_id = ind_ids[j];
+        let num_indices = t.num_indices;
+        let mut ctor_ids = Vec::with_capacity(t.ctors.len());
+
+        for c in t.ctors.into_iter() {
+            if has_loose_bvars(&c.ty, 0) {
+                return Err(reject(
+                    line_no,
+                    "constructor type has loose bound variables",
+                ));
+            }
+            let mut chk = Checker::new(env, line_no);
+            let cty_ty = chk.infer_type(&c.ty)?;
+            let _ = chk.ensure_sort(&cty_ty)?;
+
+            let mut cur = c.ty.clone();
+            let mut family = t.ty.clone();
+            let mut param_fvars = Vec::new();
+            for _ in 0..num_params {
+                let w = chk.whnf(&cur)?;
+                match w.as_ref() {
+                    ExprNode::Pi(dom, body) => {
+                        let expected = chk.whnf(&family)?;
+                        let ExprNode::Pi(expected_dom, expected_body) = expected.as_ref() else {
+                            return Err(reject(line_no, "missing inductive parameter"));
+                        };
+                        if contains_any_const(dom, &ind_ids) || !chk.def_eq(dom, expected_dom)? {
+                            return Err(reject(
+                                line_no,
+                                "constructor parameter differs from inductive parameter",
+                            ));
+                        }
+                        let fid = chk.push_local(dom.clone(), None);
+                        let fv = Rc::new(ExprNode::FVar(fid));
+                        family = instantiate(expected_body, &fv);
+                        param_fvars.push(fv.clone());
+                        cur = instantiate(body, &fv);
+                    }
+                    _ => {
+                        return Err(reject(
+                            line_no,
+                            format!("constructor '{}' has fewer binders than numParams", c.name),
+                        ))
+                    }
+                }
+            }
+
+            let mut field_fids = Vec::new();
+            let mut field_is_prop = Vec::new();
+            for _ in 0..c.num_fields {
+                let w = chk.whnf(&cur)?;
+                match w.as_ref() {
+                    ExprNode::Pi(dom, body) => {
+                        if m == 1 {
+                            is_structure_0 &= !contains_any_const(dom, &ind_ids);
+                        }
+                        // Check mutual & nested strict positivity + universe containment in dom
+                        let mut visited_containers = Vec::new();
+                        check_strict_positivity_group(
+                            &mut chk,
+                            &ind_ids,
+                            &ind_level,
+                            is_prop,
+                            dom,
+                            &mut visited_containers,
+                            line_no,
+                        )?;
+
+                        // Check field universe fits in ind_level (unless inductive is in Prop)
+                        let f_sort_expr = chk.infer_type(dom)?;
+                        let f_level = chk.ensure_sort(&f_sort_expr)?;
+                        field_is_prop.push(f_level.is_zero());
+                        if !is_prop
+                            && !level_leq(&f_level, &ind_level, &mut chk.level_fuel, line_no)?
+                        {
+                            return Err(reject(
+                                line_no,
+                                format!(
+                                    "constructor '{}' field universe is larger than inductive universe",
+                                    c.name
+                                ),
+                            ));
+                        }
+
+                        let fid = chk.push_local(dom.clone(), None);
+                        field_fids.push(fid);
+                        cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+                    }
+                    _ => {
+                        return Err(reject(
+                            line_no,
+                            format!("constructor '{}' has fewer binders than numFields", c.name),
+                        ))
+                    }
+                }
+            }
+
+            // Return type must be `Ind_j params indices`
+            let wret = chk.whnf(&cur)?;
+            let mut ret_args = Vec::new();
+            let ret_head = collect_app_spine(&wret, &mut ret_args);
+            match ret_head.as_ref() {
+                ExprNode::Const(d, us) if *d == ind_id => {
+                    if us.len() != nparams {
+                        return Err(reject(line_no, "constructor return type wrong level arity"));
+                    }
+                    for (i, u) in us.iter().enumerate() {
+                        if !level_eq(u, &Level::param(i), &mut chk.level_fuel, line_no)? {
+                            return Err(reject(
+                                line_no,
+                                "constructor return type universe params mismatch",
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(reject(
+                        line_no,
+                        format!(
+                            "constructor '{}' does not return inductive '{}'",
+                            c.name, t.name
+                        ),
+                    ))
+                }
+            }
+            if ret_args.len() != num_params + num_indices {
+                return Err(reject(
+                    line_no,
+                    format!("constructor '{}' return type wrong argument count", c.name),
+                ));
+            }
+            for (p, pf) in param_fvars.iter().enumerate() {
+                if !chk.def_eq(ret_args[p], pf)? {
+                    return Err(reject(
+                        line_no,
+                        format!("constructor '{}' return type param mismatch", c.name),
+                    ));
+                }
+            }
+            for idx_arg in &ret_args[num_params..] {
+                if contains_any_const(idx_arg, &ind_ids) {
+                    return Err(reject(
+                        line_no,
+                        format!(
+                            "constructor '{}' return index mentions inductive group",
+                            c.name
+                        ),
+                    ));
+                }
+            }
+
+            // For 1-ctor single Prop large elimination: every non-Prop field must appear in an index
+            if m == 1 {
+                for (idx_f, &fid) in field_fids.iter().enumerate() {
+                    if !field_is_prop[idx_f] {
+                        let in_index = ret_args[num_params..]
+                            .iter()
+                            .any(|index| matches!(index.as_ref(), ExprNode::FVar(i) if *i == fid));
+                        if !in_index {
+                            single_ctor_all_fields_prop_or_index = false;
+                        }
+                    }
+                }
+            }
+
+            let cid = env.add_decl(Decl {
+                name: c.name,
+                nparams,
+                ty: c.ty,
+                kind: DeclKind::Ctor(CtorInfo {
+                    ind_id,
+                    num_params,
+                    num_fields: c.num_fields,
+                }),
+            });
+            ctor_ids.push(cid);
+            flat_ctor_ids.push(cid);
+        }
+
+        ctor_ids_by_type.push(ctor_ids);
+    }
+
+    // 3. Large elimination check for single Prop inductives
+    if m == 1 && is_prop && type_allows_large[0] {
+        let valid_large = match ctor_ids_by_type[0].len() {
             0 => true,
             1 => single_ctor_all_fields_prop_or_index,
             _ => false,
@@ -2187,23 +3291,30 @@ pub fn verify_inductive(
         if !valid_large {
             return Err(reject(
                 line_no,
-                format!("Prop inductive '{}' invalidly claims allowsLargeElim", name),
+                format!(
+                    "Prop inductive '{}' invalidly claims allowsLargeElim",
+                    type_names[0]
+                ),
             ));
         }
     }
 
-    if let DeclKind::Inductive(ref mut info) = env.decls[ind_id].kind {
-        info.ctors = ctor_ids.clone();
-        info.is_structure = is_structure;
+    for j in 0..m {
+        if let DeclKind::Inductive(ref mut info) = env.decls[ind_ids[j]].kind {
+            info.ctors = ctor_ids_by_type[j].clone();
+            info.is_structure = m == 1 && is_structure_0;
+        }
     }
 
-    if name == "Nat" {
+    if m == 1 && type_names[0] == "Nat" {
+        let ind_id = ind_ids[0];
+        let ctor_ids = &ctor_ids_by_type[0];
         let nat = Rc::new(ExprNode::Const(ind_id, Vec::new()));
         let successor = Rc::new(ExprNode::Pi(nat.clone(), nat.clone()));
         let valid = nparams == 0
             && num_params == 0
-            && num_indices == 0
-            && ty == Rc::new(ExprNode::Sort(Level::succ(Level::zero())))
+            && group_nis[0] == 0
+            && type_tys[0] == Rc::new(ExprNode::Sort(Level::succ(Level::zero())))
             && ctor_ids.len() == 2
             && env.decls[ctor_ids[0]].name == "Nat.zero"
             && env.decls[ctor_ids[0]].ty == nat
@@ -2217,21 +3328,97 @@ pub fn verify_inductive(
         env.nat_succ_id = Some(ctor_ids[1]);
     }
 
-    // 4. Register and check recursors
+    // 4. Collect auxiliary nested inductive types (if any), then register and check recursors
+    let aux_types = collect_aux_nested_types(
+        env,
+        &ind_ids,
+        &ctor_ids_by_type,
+        num_params,
+        nparams,
+        line_no,
+    )?;
+    let total_types = m + aux_types.len();
+
+    let base_rec_kid = env.decls.len();
+    let mut rec_targets: Vec<usize> = Vec::with_capacity(recs.len());
+    let mut rec_kids_by_type: Vec<Option<(usize, usize)>> = vec![None; total_types];
+    for (r_idx, r) in recs.iter().enumerate() {
+        let target = infer_rec_target(
+            env,
+            &r.ty,
+            &ind_ids,
+            &aux_types,
+            num_params,
+            r.nparams,
+            nparams,
+            line_no,
+        )?;
+        let target_ni = if target < m {
+            group_nis[target]
+        } else {
+            aux_types[target - m].num_indices
+        };
+        if let Some(ni) = r.num_indices {
+            if ni != target_ni {
+                return Err(reject(
+                    line_no,
+                    "recursor numIndices disagrees with target inductive",
+                ));
+            }
+        }
+        if total_types > 1 {
+            if rec_kids_by_type[target].is_some() {
+                return Err(reject(
+                    line_no,
+                    "duplicate recursor for mutual or nested inductive type",
+                ));
+            }
+            rec_kids_by_type[target] = Some((base_rec_kid + r_idx, r.nparams));
+        }
+        rec_targets.push(target);
+    }
+
     let mut rec_ids = Vec::with_capacity(recs.len());
-    for r in recs {
-        let large_elim = !is_prop
-            || ctor_ids.is_empty()
-            || (ctor_ids.len() == 1 && single_ctor_all_fields_prop_or_index);
-        let rules = derive_recursor(env, ind_id, num_indices, large_elim, &r, line_no)?;
+    for (r, target) in recs.into_iter().zip(rec_targets) {
+        let large_elim = if m == 1 && aux_types.is_empty() {
+            !is_prop
+                || ctor_ids_by_type[0].is_empty()
+                || (ctor_ids_by_type[0].len() == 1 && single_ctor_all_fields_prop_or_index)
+        } else {
+            !is_prop
+        };
+        let call_map: Vec<Option<(usize, usize)>> = if total_types == 1 {
+            vec![Some((env.decls.len(), r.nparams))]
+        } else {
+            rec_kids_by_type.clone()
+        };
+        let rules = derive_recursor_group(
+            env,
+            &ind_ids,
+            &group_nis,
+            &aux_types,
+            target,
+            large_elim,
+            &r,
+            &call_map,
+            line_no,
+        )?;
+        let (target_ind_id, target_ni) = if target < m {
+            (ind_ids[target], group_nis[target])
+        } else {
+            (
+                aux_types[target - m].container_id,
+                aux_types[target - m].num_indices,
+            )
+        };
         let rid = env.add_decl(Decl {
             name: r.name,
             nparams: r.nparams,
             ty: r.ty,
             kind: DeclKind::Rec(RecInfo {
-                ind_id,
+                ind_id: target_ind_id,
                 num_params,
-                num_indices,
+                num_indices: target_ni,
                 num_motives: r.num_motives,
                 num_minors: r.num_minors,
                 is_k: r.is_k,
@@ -2241,11 +3428,15 @@ pub fn verify_inductive(
         rec_ids.push(rid);
     }
 
-    Ok((ind_id, ctor_ids, rec_ids))
+    Ok(VerifiedInductiveGroup {
+        ind_ids,
+        ctor_ids: flat_ctor_ids,
+        rec_ids,
+    })
 }
 
 // Build eliminators from constructor telescopes. Only the resulting closed
-// syntax can be installed. In particular a rule whose RHS mentions the
+// syntax can be installed. In particular a rule whose RHS mentions a
 // recursor must have exactly the recursive call on the corresponding subterm.
 type Telescope = Vec<(u32, Expr)>;
 
@@ -2288,142 +3479,326 @@ fn close_schema(tel: &Telescope, mut body: Expr, lambda: bool) -> Expr {
     body
 }
 
-fn derive_recursor(
+#[allow(clippy::too_many_arguments)]
+fn derive_recursor_group(
     env: &KernelEnv,
-    ind: usize,
-    ni: usize,
+    ind_ids: &[usize],
+    group_nis: &[usize],
+    aux_types: &[AuxNestedType],
+    target: usize,
     large: bool,
     rec: &PendingRec,
+    rec_kids_by_type: &[Option<(usize, usize)>],
     line: usize,
 ) -> Result<Vec<RecRule>, KernelErr> {
-    let decl = &env.decls[ind];
-    let DeclKind::Inductive(info) = &decl.kind else {
+    let m = ind_ids.len();
+    let total_types = m + aux_types.len();
+    let base_decl = &env.decls[ind_ids[0]];
+    let DeclKind::Inductive(base_info) = &base_decl.kind else {
         unreachable!()
     };
-    if rec.num_motives != 1 {
-        return Err(decline(
+
+    if rec.num_motives != total_types {
+        if rec.num_motives > total_types {
+            return Err(decline(
+                line,
+                InconclusiveReason::Unsupported,
+                "multiple recursor motives",
+            ));
+        }
+        return Err(reject(
             line,
-            InconclusiveReason::Unsupported,
-            "multiple recursor motives",
+            "recursor has fewer motives than inductive types in group",
         ));
     }
-    if rec.num_minors != info.ctors.len() || rec.rules.len() != info.ctors.len() {
+
+    let mut all_ctors: Vec<(usize, usize)> = Vec::new();
+    for (k, &iid) in ind_ids.iter().enumerate() {
+        let DeclKind::Inductive(info) = &env.decls[iid].kind else {
+            unreachable!()
+        };
+        for &cid in &info.ctors {
+            all_ctors.push((k, cid));
+        }
+    }
+    for (a_idx, aux) in aux_types.iter().enumerate() {
+        let DeclKind::Inductive(info) = &env.decls[aux.container_id].kind else {
+            unreachable!()
+        };
+        for &cid in &info.ctors {
+            all_ctors.push((m + a_idx, cid));
+        }
+    }
+
+    let target_ctors: &[usize] = if target < m {
+        let DeclKind::Inductive(info) = &env.decls[ind_ids[target]].kind else {
+            unreachable!()
+        };
+        &info.ctors
+    } else {
+        let DeclKind::Inductive(info) = &env.decls[aux_types[target - m].container_id].kind else {
+            unreachable!()
+        };
+        &info.ctors
+    };
+
+    if rec.num_minors != all_ctors.len() || rec.rules.len() != target_ctors.len() {
         return Err(reject(
             line,
             "recursor case count differs from constructor count",
         ));
     }
     if rec.is_k
-        && !(info.is_prop
-            && info.ctors.len() == 1
-            && matches!(&env.decls[info.ctors[0]].kind, DeclKind::Ctor(c) if c.num_fields == 0))
+        && !(m == 1
+            && aux_types.is_empty()
+            && base_info.is_prop
+            && base_info.ctors.len() == 1
+            && matches!(&env.decls[base_info.ctors[0]].kind, DeclKind::Ctor(c) if c.num_fields == 0))
     {
         return Err(reject(
             line,
-            "K reduction requires one fieldless constructor in Prop",
+            "K reduction requires one fieldless constructor in a single Prop inductive",
         ));
     }
-    let extra = rec.nparams.checked_sub(decl.nparams);
+    let extra = rec.nparams.checked_sub(base_decl.nparams);
     let elim_level = match extra {
         Some(0) => Level::zero(),
         Some(1) if large => Level::param(0),
         _ => return Err(reject(line, "invalid recursor elimination universe")),
     };
     let levels: Vec<_> = (0..rec.nparams).map(Level::param).collect();
-    let ind_levels = levels[rec.nparams - decl.nparams..].to_vec();
+    let ind_levels = levels[rec.nparams - base_decl.nparams..].to_vec();
     let mut schema = Schema { next: 1, line };
     let mut prefix = Vec::new();
-    let mut family = subst_level_params(&decl.ty, &ind_levels);
-    let mut params = Vec::new();
-    for _ in 0..info.num_params {
-        params.push(schema.open(&mut family, &mut prefix)?);
-    }
-    let mut indices_tel = Vec::new();
-    let mut indices = Vec::new();
-    for _ in 0..ni {
-        indices.push(schema.open(&mut family, &mut indices_tel)?);
-    }
-    let ind_head = Rc::new(ExprNode::Const(ind, ind_levels.clone()));
-    let family_at_params = mk_app_spine(ind_head.clone(), &params);
-    let major = schema.bind(&mut indices_tel, mk_app_spine(family_at_params, &indices));
-    indices.push(major);
-    let motive_ty = close_schema(&indices_tel, Rc::new(ExprNode::Sort(elim_level)), false);
-    let motive = schema.bind(&mut prefix, motive_ty);
-    let mut prefix_args = params.clone();
-    prefix_args.push(motive.clone());
 
-    let at_indices = |ty: &Expr| -> Result<Vec<Expr>, KernelErr> {
-        let mut args = Vec::new();
-        if collect_app_spine(ty, &mut args) != &ind_head
-            || args.len() != params.len() + ni
-            || !args
-                .iter()
-                .take(params.len())
-                .zip(&params)
-                .all(|(a, b)| *a == b)
-        {
-            return Err(decline(
-                line,
-                InconclusiveReason::Unsupported,
-                "recursor requires uniform family parameters",
-            ));
+    // Open shared family parameters from type 0
+    let mut base_family = subst_level_params(&base_decl.ty, &ind_levels);
+    let mut params = Vec::new();
+    for _ in 0..base_info.num_params {
+        params.push(schema.open(&mut base_family, &mut prefix)?);
+    }
+
+    let aux_insts: Vec<AuxInst> = aux_types
+        .iter()
+        .map(|a| instantiate_aux(a, &ind_levels, &params, line))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Build one motive per inductive type (primary + auxiliary nested) in the expanded group
+    let ind_heads: Vec<Expr> = ind_ids
+        .iter()
+        .map(|&iid| Rc::new(ExprNode::Const(iid, ind_levels.clone())))
+        .collect();
+    let mut motives: Vec<Expr> = Vec::with_capacity(total_types);
+    let mut target_indices_tel = Vec::new();
+    let mut target_indices = Vec::new();
+    let mut prefix_args = params.clone();
+
+    let mut chk = Checker::new(env, line);
+    for k in 0..total_types {
+        let (mut family_k, ni_k, family_at_params) = if k < m {
+            let mut fk = subst_level_params(&env.decls[ind_ids[k]].ty, &ind_levels);
+            for param in &params {
+                let ExprNode::Pi(_, body) = fk.as_ref() else {
+                    return Err(decline(
+                        line,
+                        InconclusiveReason::Unsupported,
+                        "recursor schema requires an explicit Pi telescope",
+                    ));
+                };
+                fk = instantiate(body, param);
+            }
+            (fk, group_nis[k], mk_app_spine(ind_heads[k].clone(), &params))
+        } else {
+            let aux = &aux_insts[k - m];
+            let mut fk = subst_level_params(&env.decls[aux.container_id].ty, &aux.c_us);
+            for param in &aux.c_params {
+                fk = chk.whnf(&fk)?;
+                let ExprNode::Pi(_, body) = fk.as_ref() else {
+                    return Err(decline(
+                        line,
+                        InconclusiveReason::Unsupported,
+                        "recursor schema requires an explicit Pi telescope",
+                    ));
+                };
+                fk = instantiate(body, param);
+            }
+            (fk, aux.num_indices, aux.family_at_params.clone())
+        };
+        let mut indices_tel_k = Vec::new();
+        let mut indices_k = Vec::new();
+        for _ in 0..ni_k {
+            indices_k.push(schema.open(&mut family_k, &mut indices_tel_k)?);
         }
-        Ok(args.into_iter().skip(params.len()).cloned().collect())
+        let major_k = schema.bind(
+            &mut indices_tel_k,
+            mk_app_spine(family_at_params, &indices_k),
+        );
+        indices_k.push(major_k);
+        let motive_ty_k =
+            close_schema(&indices_tel_k, Rc::new(ExprNode::Sort(elim_level.clone())), false);
+        let motive_k = schema.bind(&mut prefix, motive_ty_k);
+        motives.push(motive_k.clone());
+        prefix_args.push(motive_k);
+        if k == target {
+            target_indices_tel = indices_tel_k;
+            target_indices = indices_k;
+        }
+    }
+
+    let match_group_indices = |chk: &mut Checker, ty: &Expr| -> Result<(usize, Vec<Expr>), KernelErr> {
+        let mut args = Vec::new();
+        let head = collect_app_spine(ty, &mut args);
+        if let Some(q) = ind_heads.iter().position(|h| h == head) {
+            if args.len() != params.len() + group_nis[q]
+                || !args
+                    .iter()
+                    .take(params.len())
+                    .zip(&params)
+                    .all(|(a, b)| *a == b)
+            {
+                return Err(decline(
+                    line,
+                    InconclusiveReason::Unsupported,
+                    "recursor requires uniform family parameters",
+                ));
+            }
+            return Ok((q, args.into_iter().skip(params.len()).cloned().collect()));
+        }
+        if let ExprNode::Const(c_id, c_us) = head.as_ref() {
+            for (a_idx, aux) in aux_insts.iter().enumerate() {
+                if *c_id == aux.container_id
+                    && c_us.len() == aux.c_us.len()
+                    && args.len() == aux.c_params.len() + aux.num_indices
+                    && c_us
+                        .iter()
+                        .zip(aux.c_us.iter())
+                        .all(|(u1, u2)| level_eq(u1, u2, &mut chk.level_fuel, line).unwrap_or(false))
+                {
+                    let mut params_match = true;
+                    for (a, b) in args[..aux.c_params.len()].iter().zip(aux.c_params.iter()) {
+                        if *a != b && !chk.def_eq(a, b)? {
+                            params_match = false;
+                            break;
+                        }
+                    }
+                    if params_match {
+                        return Ok((
+                            m + a_idx,
+                            args.into_iter().skip(aux.c_params.len()).cloned().collect(),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(decline(
+            line,
+            InconclusiveReason::Unsupported,
+            "recursor requires uniform family parameters",
+        ))
     };
-    let mut cases = Vec::new();
-    for &cid in &info.ctors {
+
+    type RecCall = (usize, Telescope, Vec<Expr>);
+    let mut target_cases: Vec<(usize, Telescope, Expr, Vec<RecCall>)> = Vec::new();
+
+    for &(k, cid) in &all_ctors {
         let ctor = &env.decls[cid];
         let DeclKind::Ctor(ci) = &ctor.kind else {
             unreachable!()
         };
-        let mut ty = subst_level_params(&ctor.ty, &ind_levels);
-        for (param, (_, expected)) in params.iter().zip(&prefix) {
-            let ExprNode::Pi(dom, body) = ty.as_ref() else {
-                return Err(reject(line, "missing constructor parameter"));
-            };
-            if dom != expected {
-                return Err(reject(
-                    line,
-                    "constructor parameter type differs from family",
-                ));
+        let mut ty = if k < m {
+            let mut t = subst_level_params(&ctor.ty, &ind_levels);
+            for (param, (_, expected)) in params.iter().zip(&prefix) {
+                let ExprNode::Pi(dom, body) = t.as_ref() else {
+                    return Err(reject(line, "missing constructor parameter"));
+                };
+                if dom != expected {
+                    return Err(reject(
+                        line,
+                        "constructor parameter type differs from family",
+                    ));
+                }
+                t = instantiate(body, param);
             }
-            ty = instantiate(body, param);
-        }
+            t
+        } else {
+            let aux = &aux_insts[k - m];
+            let mut t = subst_level_params(&ctor.ty, &aux.c_us);
+            for param in &aux.c_params {
+                t = chk.whnf(&t)?;
+                let ExprNode::Pi(_, body) = t.as_ref() else {
+                    return Err(reject(line, "missing nested constructor parameter"));
+                };
+                t = instantiate(body, param);
+            }
+            t
+        };
         let mut fields = Vec::new();
         let mut field_args = Vec::new();
         let mut ih_tel = Vec::new();
-        let mut calls = Vec::new();
+        let mut calls: Vec<RecCall> = Vec::new();
         for _ in 0..ci.num_fields {
+            if !matches!(ty.as_ref(), ExprNode::Pi(..)) {
+                ty = chk.whnf(&ty)?;
+            }
             let field = schema.open(&mut ty, &mut fields)?;
             let mut result = fields.last().unwrap().1.clone();
             field_args.push(field.clone());
-            if !contains_const(&result, ind) {
+            if !contains_any_const(&result, ind_ids) {
                 continue;
             }
             let mut inner = Vec::new();
             let mut local_args = Vec::new();
-            while matches!(result.as_ref(), ExprNode::Pi(..)) {
+            loop {
+                if !matches!(result.as_ref(), ExprNode::Pi(..)) {
+                    let wr = chk.whnf(&result)?;
+                    if !matches!(wr.as_ref(), ExprNode::Pi(..)) {
+                        result = wr;
+                        break;
+                    }
+                    result = wr;
+                }
                 local_args.push(schema.open(&mut result, &mut inner)?);
             }
-            let mut rec_args = at_indices(&result)?;
+            let (q, mut rec_args) = match_group_indices(&mut chk, &result)?;
             rec_args.push(mk_app_spine(field, &local_args));
-            let ih = mk_app_spine(motive.clone(), &rec_args);
+            let ih = mk_app_spine(motives[q].clone(), &rec_args);
             schema.bind(&mut ih_tel, close_schema(&inner, ih, false));
-            calls.push((inner, rec_args));
+            calls.push((q, inner, rec_args));
         }
-        let mut ret = at_indices(&ty)?;
-        let ctor_at_params =
-            mk_app_spine(Rc::new(ExprNode::Const(cid, ind_levels.clone())), &params);
+        if k >= m {
+            ty = chk.whnf(&ty)?;
+        }
+        let (ret_q, mut ret) = match_group_indices(&mut chk, &ty)?;
+        if ret_q != k {
+            return Err(reject(
+                line,
+                "constructor return type does not match its inductive type",
+            ));
+        }
+        let ctor_at_params = if k < m {
+            mk_app_spine(Rc::new(ExprNode::Const(cid, ind_levels.clone())), &params)
+        } else {
+            let aux = &aux_insts[k - m];
+            mk_app_spine(
+                Rc::new(ExprNode::Const(cid, aux.c_us.clone())),
+                &aux.c_params,
+            )
+        };
         ret.push(mk_app_spine(ctor_at_params, &field_args));
-        let case_ty = close_schema(&ih_tel, mk_app_spine(motive.clone(), &ret), false);
+        let case_ty = close_schema(&ih_tel, mk_app_spine(motives[k].clone(), &ret), false);
         let minor = schema.bind(&mut prefix, close_schema(&fields, case_ty, false));
         prefix_args.push(minor.clone());
-        cases.push((cid, fields, mk_app_spine(minor, &field_args), calls));
+        if k == target {
+            target_cases.push((cid, fields, mk_app_spine(minor, &field_args), calls));
+        }
     }
 
-    let ret = close_schema(&indices_tel, mk_app_spine(motive, &indices), false);
+    let ret = close_schema(
+        &target_indices_tel,
+        mk_app_spine(motives[target].clone(), &target_indices),
+        false,
+    );
     let expected = close_schema(&prefix, ret, false);
-    let mut chk = Checker::new(env, line);
     let supplied_sort = chk.infer_type(&rec.ty)?;
     chk.ensure_sort(&supplied_sort)?;
     if !chk.def_eq(&expected, &rec.ty)? {
@@ -2432,14 +3807,27 @@ fn derive_recursor(
             "recursor type differs from the derived eliminator",
         ));
     }
-    let recurse = mk_app_spine(
-        Rc::new(ExprNode::Const(env.decls.len(), levels)),
-        &prefix_args,
-    );
+
     let mut rules = Vec::new();
-    for (cid, fields, mut body, calls) in cases {
-        for (inner, args) in calls {
-            let call = close_schema(&inner, mk_app_spine(recurse.clone(), &args), true);
+    for (cid, fields, mut body, calls) in target_cases {
+        for (q, inner, args) in calls {
+            let Some((rec_kid_q, rec_nparams_q)) = rec_kids_by_type[q] else {
+                return Err(reject(
+                    line,
+                    "mutual recursor missing target recursor for recursive field",
+                ));
+            };
+            if rec_nparams_q != rec.nparams {
+                return Err(reject(
+                    line,
+                    "mutual recursors disagree on universe parameter count",
+                ));
+            }
+            let recurse_q = mk_app_spine(
+                Rc::new(ExprNode::Const(rec_kid_q, levels.clone())),
+                &prefix_args,
+            );
+            let call = close_schema(&inner, mk_app_spine(recurse_q, &args), true);
             body = Rc::new(ExprNode::App(body, call));
         }
         let rhs = close_schema(&prefix, close_schema(&fields, body, true), true);
@@ -2485,29 +3873,38 @@ fn rule_matches(chk: &mut Checker, expected: &Expr, supplied: &Expr) -> Result<b
     Ok(false)
 }
 
-fn check_strict_positivity(
+type VisitedContainer = (usize, Vec<Rc<Level>>, Vec<Expr>);
+
+#[allow(clippy::too_many_arguments)]
+fn check_strict_positivity_group(
     chk: &mut Checker,
-    ind_id: usize,
+    group_ids: &[usize],
+    ind_level: &Rc<Level>,
+    is_prop: bool,
     e: &Expr,
+    visited_containers: &mut Vec<VisitedContainer>,
     line_no: usize,
 ) -> Result<(), KernelErr> {
-    if !contains_const(e, ind_id) {
+    if !contains_any_const(e, group_ids) {
         return Ok(());
     }
     let w = chk.whnf(e)?;
     match w.as_ref() {
         ExprNode::Pi(dom, body) => {
-            if contains_const(dom, ind_id) {
+            if contains_any_const(dom, group_ids) {
                 return Err(reject(
                     line_no,
                     "non-strictly-positive occurrence of inductive in constructor argument",
                 ));
             }
             let fid = chk.push_local(dom.clone(), None);
-            let res = check_strict_positivity(
+            let res = check_strict_positivity_group(
                 chk,
-                ind_id,
+                group_ids,
+                ind_level,
+                is_prop,
                 &instantiate(body, &Rc::new(ExprNode::FVar(fid))),
+                visited_containers,
                 line_no,
             );
             chk.pop_local();
@@ -2517,9 +3914,9 @@ fn check_strict_positivity(
             let mut args = Vec::new();
             let head = collect_app_spine(&w, &mut args);
             match head.as_ref() {
-                ExprNode::Const(d, _) if *d == ind_id => {
+                ExprNode::Const(d, _) if group_ids.contains(d) => {
                     for a in args {
-                        if contains_const(a, ind_id) {
+                        if contains_any_const(a, group_ids) {
                             return Err(reject(
                                 line_no,
                                 "inductive occurs in its own index argument",
@@ -2528,18 +3925,145 @@ fn check_strict_positivity(
                     }
                     Ok(())
                 }
-                ExprNode::Const(d, _) => {
-                    if matches!(chk.env.decls[*d].kind, DeclKind::Inductive(_)) {
-                        return Err(decline(
+                ExprNode::Const(c_id, c_us) => {
+                    let (c_np, c_ni, c_ctors) = match &chk.env.decls[*c_id].kind {
+                        DeclKind::Inductive(info) => {
+                            (info.num_params, info.num_indices, info.ctors.clone())
+                        }
+                        _ => {
+                            return Err(reject(
+                                line_no,
+                                "non-strictly-positive occurrence of inductive",
+                            ));
+                        }
+                    };
+                    if args.len() != c_np + c_ni {
+                        return Err(reject(
                             line_no,
-                            InconclusiveReason::Unsupported,
-                            "nested inductive occurrence declined",
+                            "nested inductive container has wrong arity",
                         ));
                     }
-                    Err(reject(
-                        line_no,
-                        "non-strictly-positive occurrence of inductive",
-                    ))
+                    for idx_arg in &args[c_np..] {
+                        if contains_any_const(idx_arg, group_ids) {
+                            return Err(reject(
+                                line_no,
+                                "nested inductive occurs in container index argument",
+                            ));
+                        }
+                    }
+                    // Guard against phantom-parameter / Lean #14576 escapes (e.g. `Phantom (Bad -> False)`).
+                    for p_arg in &args[..c_np] {
+                        if contains_any_const(p_arg, group_ids) {
+                            check_strict_positivity_group(
+                                chk,
+                                group_ids,
+                                ind_level,
+                                is_prop,
+                                p_arg,
+                                visited_containers,
+                                line_no,
+                            )?;
+                        }
+                    }
+                    let c_params: Vec<Expr> = args[..c_np].iter().map(|&x| x.clone()).collect();
+                    let mut already_visited = false;
+                    for (vc_id, vc_us, vc_params) in visited_containers.iter() {
+                        if *vc_id == *c_id
+                            && vc_us.len() == c_us.len()
+                            && vc_params.len() == c_params.len()
+                        {
+                            let us_eq = vc_us.iter().zip(c_us.iter()).all(|(a, b)| {
+                                level_eq(a, b, &mut chk.level_fuel, line_no).unwrap_or(false)
+                            });
+                            if us_eq {
+                                let mut params_eq = true;
+                                for (a, b) in vc_params.iter().zip(c_params.iter()) {
+                                    if !chk.def_eq(a, b)? {
+                                        params_eq = false;
+                                        break;
+                                    }
+                                }
+                                if params_eq {
+                                    already_visited = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if already_visited {
+                        return Ok(());
+                    }
+                    visited_containers.push((*c_id, c_us.clone(), c_params.clone()));
+                    if visited_containers.len() > 256 {
+                        return Err(decline(
+                            line_no,
+                            InconclusiveReason::StepBudgetExceeded,
+                            "nested inductive container nesting depth exceeded",
+                        ));
+                    }
+
+                    for ctor_id in c_ctors {
+                        let (ctor_ty_raw, ctor_nfields) = {
+                            let cd = &chk.env.decls[ctor_id];
+                            let DeclKind::Ctor(ci) = &cd.kind else {
+                                unreachable!()
+                            };
+                            (cd.ty.clone(), ci.num_fields)
+                        };
+                        let mut cur = subst_level_params(&ctor_ty_raw, c_us);
+                        for p_val in &c_params {
+                            let wc = chk.whnf(&cur)?;
+                            let ExprNode::Pi(_, body) = wc.as_ref() else {
+                                return Err(reject(
+                                    line_no,
+                                    "nested container constructor missing param",
+                                ));
+                            };
+                            cur = instantiate(body, p_val);
+                        }
+                        let mut pushed = 0usize;
+                        for _ in 0..ctor_nfields {
+                            let wc = chk.whnf(&cur)?;
+                            let ExprNode::Pi(dom, body) = wc.as_ref() else {
+                                for _ in 0..pushed {
+                                    chk.pop_local();
+                                }
+                                return Err(reject(
+                                    line_no,
+                                    "nested container constructor missing field",
+                                ));
+                            };
+                            check_strict_positivity_group(
+                                chk,
+                                group_ids,
+                                ind_level,
+                                is_prop,
+                                dom,
+                                visited_containers,
+                                line_no,
+                            )?;
+                            let f_sort = chk.infer_type(dom)?;
+                            let f_level = chk.ensure_sort(&f_sort)?;
+                            if !is_prop
+                                && !level_leq(&f_level, ind_level, &mut chk.level_fuel, line_no)?
+                            {
+                                for _ in 0..pushed {
+                                    chk.pop_local();
+                                }
+                                return Err(reject(
+                                    line_no,
+                                    "nested inductive container field universe is larger than inductive universe",
+                                ));
+                            }
+                            let fid = chk.push_local(dom.clone(), None);
+                            pushed += 1;
+                            cur = instantiate(body, &Rc::new(ExprNode::FVar(fid)));
+                        }
+                        for _ in 0..pushed {
+                            chk.pop_local();
+                        }
+                    }
+                    Ok(())
                 }
                 _ => Err(reject(
                     line_no,
@@ -2689,5 +4213,118 @@ mod tests {
         assert!(!chk.def_eq(&t, &u).unwrap());
         chk.def_eq_fuel = 0;
         assert!(!chk.def_eq(&t, &u).unwrap());
+    }
+
+    #[test]
+    fn adversarial_forged_proj_rejected() {
+        // Adversarial regression tests for leanprover/lean4#14576 & #16730:
+        // forged Expr.proj (wrong struct, out-of-bounds field, multi-ctor, indexed) MUST REJECT.
+        let mut env = KernelEnv::new();
+        let type0 = sort(Level::succ(Level::zero()));
+
+        // Structure A : Type 0 with 1 ctor A.mk : Prop -> A
+        let ind_a = env.add_decl(Decl {
+            name: "StructA".into(),
+            nparams: 0,
+            ty: type0.clone(),
+            kind: DeclKind::Inductive(IndInfo {
+                num_params: 0,
+                num_indices: 0,
+                ctors: Vec::new(),
+                is_prop: false,
+                is_structure: true,
+            }),
+        });
+        let ctor_a = env.add_decl(Decl {
+            name: "StructA.mk".into(),
+            nparams: 0,
+            ty: pi(prop(), constant(ind_a, &[])),
+            kind: DeclKind::Ctor(CtorInfo {
+                ind_id: ind_a,
+                num_params: 0,
+                num_fields: 1,
+            }),
+        });
+        if let DeclKind::Inductive(ref mut info) = env.decls[ind_a].kind {
+            info.ctors.push(ctor_a);
+        }
+
+        // Structure B : Type 0 with 1 ctor B.mk : Type 0 -> B
+        let ind_b = env.add_decl(Decl {
+            name: "StructB".into(),
+            nparams: 0,
+            ty: type0.clone(),
+            kind: DeclKind::Inductive(IndInfo {
+                num_params: 0,
+                num_indices: 0,
+                ctors: Vec::new(),
+                is_prop: false,
+                is_structure: true,
+            }),
+        });
+        let ctor_b = env.add_decl(Decl {
+            name: "StructB.mk".into(),
+            nparams: 0,
+            ty: pi(type0.clone(), constant(ind_b, &[])),
+            kind: DeclKind::Ctor(CtorInfo {
+                ind_id: ind_b,
+                num_params: 0,
+                num_fields: 1,
+            }),
+        });
+        if let DeclKind::Inductive(ref mut info) = env.decls[ind_b].kind {
+            info.ctors.push(ctor_b);
+        }
+
+        // Indexed inductive IdxS : Prop -> Type 0 (num_indices = 1, MUST reject Proj)
+        let ind_idx = env.add_decl(Decl {
+            name: "IndexedS".into(),
+            nparams: 0,
+            ty: pi(prop(), type0.clone()),
+            kind: DeclKind::Inductive(IndInfo {
+                num_params: 0,
+                num_indices: 1,
+                ctors: vec![ctor_a],
+                is_prop: false,
+                is_structure: true,
+            }),
+        });
+
+        // Multi-ctor inductive (is_structure = false, MUST reject Proj)
+        let ind_multi = env.add_decl(Decl {
+            name: "MultiCtor".into(),
+            nparams: 0,
+            ty: type0,
+            kind: DeclKind::Inductive(IndInfo {
+                num_params: 0,
+                num_indices: 0,
+                ctors: vec![ctor_a, ctor_b],
+                is_prop: false,
+                is_structure: false,
+            }),
+        });
+
+        let mut chk = Checker::new(&env, 1);
+        let a_val = Rc::new(ExprNode::FVar(chk.push_local(constant(ind_a, &[]), None)));
+
+        // 1. Valid projection on StructA.0 succeeds
+        let ok_proj = Rc::new(ExprNode::Proj(ind_a, 0, a_val.clone()));
+        assert!(chk.infer_type(&ok_proj).is_ok());
+
+        // 2. Forged wrong-structure projection (StructB.0 applied to StructA value) -> REJECT
+        let wrong_struct = Rc::new(ExprNode::Proj(ind_b, 0, a_val.clone()));
+        assert!(matches!(chk.infer_type(&wrong_struct), Err(KernelErr::Reject(..))));
+
+        // 3. Out-of-bounds field index (StructA.1 when num_fields = 1) -> REJECT
+        let oob_proj = Rc::new(ExprNode::Proj(ind_a, 1, a_val.clone()));
+        assert!(matches!(chk.infer_type(&oob_proj), Err(KernelErr::Reject(..))));
+
+        // 4. Indexed inductive projection -> REJECT
+        let idx_proj = Rc::new(ExprNode::Proj(ind_idx, 0, a_val.clone()));
+        assert!(matches!(chk.infer_type(&idx_proj), Err(KernelErr::Reject(..))));
+
+        // 5. Multi-constructor inductive projection -> REJECT
+        let multi_proj = Rc::new(ExprNode::Proj(ind_multi, 0, a_val));
+        assert!(matches!(chk.infer_type(&multi_proj), Err(KernelErr::Reject(..))));
     }
 }

@@ -1,17 +1,21 @@
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+mod arena_compress;
 mod arena_kernel;
 mod arena_ndjson;
+mod lrat;
 
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process;
 
-use sbir_core::{check_bytes, Verdict};
+use sbir_core::{check_bytes, RejectReason, Verdict};
 use sbir_format::*;
 
-use arena_ndjson::{check_lean4export_ndjson, parse_json};
+use arena_ndjson::{check_lean4export_ndjson_opts, parse_json, ArenaOptions};
 
 fn hex32(bytes: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
@@ -208,13 +212,29 @@ fn emit_fixtures(dir: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn check_auto(buf: &[u8]) -> (Verdict, Option<String>) {
+fn check_auto(buf: &[u8], opts: ArenaOptions) -> (Verdict, Option<String>) {
     if buf.len() >= 8 && buf[0..8] == MAGIC {
         (check_bytes(buf), None)
+    } else if buf.len() >= arena_compress::SBIRC_MAGIC.len()
+        && &buf[0..8] == arena_compress::SBIRC_MAGIC
+    {
+        match arena_compress::decode_binary(buf).and_then(|ir| arena_compress::write_ndjson(&ir)) {
+            Ok((nd, _)) => {
+                let (v, note) = check_lean4export_ndjson_opts(&nd, opts);
+                (v, Some(note))
+            }
+            Err(e) => (
+                Verdict::Reject {
+                    reason: RejectReason::BadDecl,
+                    loc: 0,
+                },
+                Some(format!("REJECTED .zfc decode: {}", e)),
+            ),
+        }
     } else if let Ok(text) = std::str::from_utf8(buf) {
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
         if trimmed.starts_with('{') {
-            let (v, note) = check_lean4export_ndjson(trimmed);
+            let (v, note) = check_lean4export_ndjson_opts(trimmed, opts);
             return (v, Some(note));
         }
         (check_bytes(buf), None)
@@ -223,16 +243,208 @@ fn check_auto(buf: &[u8]) -> (Verdict, Option<String>) {
     }
 }
 
+fn cli_flag_val(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn cli_parse_roots(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn run_compress_cmd(args: &[String]) -> Result<(), String> {
+    let input_path = args.get(2).ok_or("missing input .ndjson path")?;
+    let label = cli_flag_val(args, "--label").unwrap_or_else(|| {
+        Path::new(input_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(input_path)
+            .to_string()
+    });
+    let roots = cli_flag_val(args, "--roots").map(|s| cli_parse_roots(&s));
+    let out_dir = cli_flag_val(args, "--out-dir");
+    let out_ndjson = cli_flag_val(args, "--out-ndjson");
+    let out_bin = cli_flag_val(args, "--out-bin");
+    let emit_lean_path = cli_flag_val(args, "--emit-lean");
+    let base_import = cli_flag_val(args, "--base-import");
+    let json_out = cli_flag_val(args, "--json-out");
+    let md_out = cli_flag_val(args, "--md-out");
+    let tamper_dir = cli_flag_val(args, "--tamper-dir");
+
+    let text = fs::read_to_string(input_path).map_err(|e| format!("read {}: {}", input_path, e))?;
+    let run = arena_compress::compress(&text, roots, arena_compress::P3Opts::default())?;
+    if !run.roundtrip_identical {
+        return Err("binary roundtrip did not reproduce canonical NDJSON".into());
+    }
+    for (stage, pres) in &run.preservation {
+        if !pres.ok() {
+            return Err(format!("preservation failed at {}: {:?}", stage, pres.mismatches));
+        }
+    }
+    if let Some(dir) = &out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {}", dir, e))?;
+        for (name, nd) in &run.ndjson {
+            let p = format!("{}/{}.ndjson", dir, name);
+            fs::write(&p, nd).map_err(|e| format!("write {}: {}", p, e))?;
+        }
+        let bp = format!("{}/pass5.zfc", dir);
+        fs::write(&bp, &run.binary).map_err(|e| format!("write {}: {}", bp, e))?;
+    }
+    if let Some(p) = &out_ndjson {
+        if let Some((_, nd)) = run.ndjson.last() {
+            fs::write(p, nd).map_err(|e| format!("write {}: {}", p, e))?;
+        }
+    }
+    if let Some(p) = &out_bin {
+        fs::write(p, &run.binary).map_err(|e| format!("write {}: {}", p, e))?;
+    }
+    if let Some(p) = &emit_lean_path {
+        let ir5 = arena_compress::decode_binary(&run.binary)?;
+        let lean_src = arena_compress::emit_lean(
+            &ir5,
+            &arena_compress::EmitLeanOpts {
+                base_import,
+                roots: run.roots.clone(),
+                chunk_size: 400,
+            },
+        )?;
+        fs::write(p, lean_src).map_err(|e| format!("write {}: {}", p, e))?;
+    }
+    if let Some(tdir) = &tamper_dir {
+        fs::create_dir_all(tdir).map_err(|e| format!("mkdir {}: {}", tdir, e))?;
+        let ir5 = arena_compress::decode_binary(&run.binary)?;
+        for (name, tampered) in arena_compress::tamper_variants(&ir5)? {
+            let (nd, _) = arena_compress::write_ndjson(&tampered)?;
+            let p = format!("{}/{}.ndjson", tdir, name);
+            fs::write(&p, nd).map_err(|e| format!("write {}: {}", p, e))?;
+        }
+    }
+    if let Some(p) = &json_out {
+        fs::write(p, run.telemetry_json(&label)).map_err(|e| format!("write {}: {}", p, e))?;
+    }
+    let tmd = run.telemetry_md(&label);
+    if let Some(p) = &md_out {
+        fs::write(p, &tmd).map_err(|e| format!("write {}: {}", p, e))?;
+    }
+    println!("{}", tmd);
+    Ok(())
+}
+
+fn run_emit_lean_cmd(args: &[String]) -> Result<(), String> {
+    let in_p = args.get(2).ok_or("missing input .ndjson or .zfc")?;
+    let out_p = args.get(3).ok_or("missing output .lean")?;
+    let roots = cli_flag_val(args, "--roots")
+        .map(|s| cli_parse_roots(&s))
+        .unwrap_or_default();
+    let base_import = cli_flag_val(args, "--base-import");
+    let bytes = fs::read(in_p).map_err(|e| format!("read {}: {}", in_p, e))?;
+    let ir = if bytes.len() >= arena_compress::SBIRC_MAGIC.len()
+        && &bytes[0..8] == arena_compress::SBIRC_MAGIC
+    {
+        arena_compress::decode_binary(&bytes)?
+    } else {
+        let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", in_p))?;
+        arena_compress::parse_ndjson(&text)?
+    };
+    let lean_src = arena_compress::emit_lean(
+        &ir,
+        &arena_compress::EmitLeanOpts {
+            base_import,
+            roots,
+            chunk_size: 400,
+        },
+    )?;
+    let nbytes = lean_src.len();
+    fs::write(out_p, lean_src).map_err(|e| format!("write {}: {}", out_p, e))?;
+    println!(
+        "Emitted {} ({} bytes, {} decls, {} exprs)",
+        out_p,
+        nbytes,
+        ir.decls.len(),
+        ir.exprs.len()
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  sbir-cli verify <file.sbir | file.ndjson | -> [--view <file.sbview>]\n  sbir-cli --arena < input\n  sbir-cli emit-fixtures <out-dir>"
+            "Usage:\n  sbir-cli verify <file.sbir | file.zfc | file.ndjson | -> [--view <file.sbview>]\n  sbir-cli --arena [--enable-str-lit] < input\n  sbir-cli compress <in.ndjson> [--roots r1,r2] [--out-dir <dir>] [--out-ndjson <p>] [--out-bin <p>] [--emit-lean <p.lean>] [--base-import <Mod>] [--json-out <p>] [--md-out <p>] [--tamper-dir <dir>]\n  sbir-cli decode <in.zfc> <out.ndjson>\n  sbir-cli emit-lean <in.ndjson|in.zfc> <out.lean> [--roots r1,r2] [--base-import <Mod>]\n  sbir-cli emit-fixtures <out-dir>"
         );
         process::exit(2);
     }
 
+    // Opt-in feature flags (default behaviour is unchanged without them).
+    let opts = ArenaOptions {
+        enable_str_lit: args.iter().skip(2).any(|a| a == "--enable-str-lit"),
+        print_nat_prim_digests: args.iter().skip(2).any(|a| a == "--print-nat-prim-digests"),
+    };
+
     match args[1].as_str() {
+        "compress" => {
+            let args_owned = args.clone();
+            let handle = std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn(move || run_compress_cmd(&args_owned));
+            match handle.map(|h| h.join()) {
+                Ok(Ok(Ok(()))) => process::exit(0),
+                Ok(Ok(Err(e))) => {
+                    eprintln!("compress error: {}", e);
+                    process::exit(1);
+                }
+                _ => {
+                    eprintln!("internal error in compress thread");
+                    process::exit(2);
+                }
+            }
+        }
+        "decode" => {
+            let (in_p, out_p) = match (args.get(2), args.get(3)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => {
+                    eprintln!("Usage: sbir-cli decode <in.zfc> <out.ndjson>");
+                    process::exit(2);
+                }
+            };
+            let res = fs::read(in_p)
+                .map_err(|e| format!("read {}: {}", in_p, e))
+                .and_then(|b| arena_compress::decode_binary(&b))
+                .and_then(|ir| arena_compress::write_ndjson(&ir))
+                .and_then(|(nd, lines)| {
+                    fs::write(out_p, &nd).map_err(|e| format!("write {}: {}", out_p, e))?;
+                    println!("Decoded {} -> {} ({} lines, {} bytes)", in_p, out_p, lines, nd.len());
+                    Ok(())
+                });
+            if let Err(e) = res {
+                eprintln!("decode error: {}", e);
+                process::exit(1);
+            }
+            process::exit(0);
+        }
+        "emit-lean" => {
+            let args_owned = args.clone();
+            let handle = std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn(move || run_emit_lean_cmd(&args_owned));
+            match handle.map(|h| h.join()) {
+                Ok(Ok(Ok(()))) => process::exit(0),
+                Ok(Ok(Err(e))) => {
+                    eprintln!("emit-lean error: {}", e);
+                    process::exit(1);
+                }
+                _ => {
+                    eprintln!("internal error in emit-lean thread");
+                    process::exit(2);
+                }
+            }
+        }
         "emit-fixtures" => {
             let dir = args.get(2).map(|s| s.as_str()).unwrap_or("fixtures");
             if let Err(e) = emit_fixtures(dir) {
@@ -249,8 +461,8 @@ fn main() {
             }
             // Deep (but legitimate) terms recurse; give the check a large stack.
             let handle = std::thread::Builder::new()
-                .stack_size(256 * 1024 * 1024)
-                .spawn(move || check_auto(&buf));
+                .stack_size(1024 * 1024 * 1024)
+                .spawn(move || check_auto(&buf, opts));
             let (verdict, note) = match handle.map(|h| h.join()) {
                 Ok(Ok(r)) => r,
                 _ => {
@@ -274,6 +486,59 @@ fn main() {
             }
             process::exit(verdict.arena_exit_code());
         }
+        "verify-lrat" => {
+            let cnf_path = match args.get(2) {
+                Some(p) => p,
+                None => {
+                    eprintln!("Usage: sbir-cli verify-lrat <formula.cnf> <proof.lrat>");
+                    process::exit(2);
+                }
+            };
+            let lrat_path = match args.get(3) {
+                Some(p) => p,
+                None => {
+                    eprintln!("Usage: sbir-cli verify-lrat <formula.cnf> <proof.lrat>");
+                    process::exit(2);
+                }
+            };
+            let cnf_bytes = match fs::read(cnf_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read CNF error ({}): {}", cnf_path, e);
+                    process::exit(1);
+                }
+            };
+            let lrat_bytes = match fs::read(lrat_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read LRAT error ({}): {}", lrat_path, e);
+                    process::exit(1);
+                }
+            };
+            match lrat::verify_lrat(&cnf_bytes, &lrat_bytes) {
+                lrat::LratVerdict::Accept(r) => {
+                    println!(
+                        "{{\"status\":\"ACCEPT\",\"exit_code\":0,\"formula_clauses\":{},\"clauses_added\":{},\"deletions_applied\":{},\"rat_steps\":{},\"empty_clause_id\":{},\"cnf_sha256\":\"{}\",\"lrat_sha256\":\"{}\"}}",
+                        r.formula_clauses,
+                        r.clauses_added,
+                        r.deletions_applied,
+                        r.rat_steps,
+                        r.empty_clause_id,
+                        hex32(&r.cnf_sha256),
+                        hex32(&r.lrat_sha256),
+                    );
+                    process::exit(0);
+                }
+                lrat::LratVerdict::Reject { line, reason } => {
+                    println!(
+                        "{{\"status\":\"REJECT\",\"exit_code\":1,\"line\":{},\"reason\":\"{}\"}}",
+                        line,
+                        reason.replace('"', "\\\"")
+                    );
+                    process::exit(1);
+                }
+            }
+        }
         "verify" => {
             let path = match args.get(2) {
                 Some(p) => p,
@@ -283,8 +548,8 @@ fn main() {
                 }
             };
             let mut view_path: Option<&str> = None;
-            if args.len() >= 5 && args[3] == "--view" {
-                view_path = Some(args[4].as_str());
+            if let Some(i) = args.iter().position(|a| a == "--view") {
+                view_path = args.get(i + 1).map(|s| s.as_str());
             }
             let buf = if path == "-" {
                 let mut b = Vec::new();
@@ -302,7 +567,7 @@ fn main() {
                     }
                 }
             };
-            let (verdict, note) = check_auto(&buf);
+            let (verdict, note) = check_auto(&buf, opts);
             print_receipt_json(&verdict, view_path, note.as_deref());
             process::exit(verdict.arena_exit_code());
         }
