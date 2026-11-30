@@ -1,6 +1,6 @@
 {
   "name": "sbir-core",
-  "description": "Structural pre-screen for lean4export NDJSON, not a Lean kernel: rejects forbidden axioms (by name), malformed exports, duplicate names, universe-arity errors and structurally invalid inductives; declines everything else. It never type-checks definition or theorem values, so it never accepts (exit 0 is never returned).",
+  "description": "Clean-room, #![forbid(unsafe_code)], zero-external-crate Lean 4 CIC kernel + SBIR structural checker for lean4export NDJSON: verifies universes (IMax), bidirectional CIC typing, WHNF/def_eq (beta/zeta/delta/iota/proj/eta/proof-irrelevance), single/mutual/nested inductives, Acc.rec subsingleton elimination, BigNat, quotients, and standard axioms; rejects structural/typing/inductive/banned-axiom errors; declines outside the verified fragment.",
   "license": "Apache-2.0 OR MIT",
   "command": "/usr/local/bin/sbir-cli --arena",
   "input_format": "lean4export-ndjson-v3.1",
