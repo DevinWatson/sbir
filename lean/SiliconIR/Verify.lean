@@ -4,11 +4,15 @@
   - `SiliconIR.Verify.LevelSoundness`
   - `SiliconIR.Verify.BigNatSoundness`
   - `SiliconIR.Verify.SbirSoundness`
+  - `SiliconIR.Verify.CoverSoundness`
+  - `SiliconIR.Verify.CountSoundness`
 -/
 
 import SiliconIR.Verify.LevelSoundness
 import SiliconIR.Verify.BigNatSoundness
 import SiliconIR.Verify.SbirSoundness
+import SiliconIR.Verify.CoverSoundness
+import SiliconIR.Verify.CountSoundness
 
 #print axioms SiliconIR.Verify.Level.levelEq_sound
 #print axioms SiliconIR.Verify.Level.imax_zero_right
@@ -28,3 +32,11 @@ import SiliconIR.Verify.SbirSoundness
 #print axioms SiliconIR.Verify.consistency
 #print axioms SiliconIR.Verify.checkTrace_consistent
 #print axioms SiliconIR.Verify.sbirCtxOk_nonempty
+#print axioms SiliconIR.Verify.Cover.cover_unsat
+#print axioms SiliconIR.Verify.Cover.compact_boundary_sound
+#print axioms SiliconIR.Verify.Cover.chunk_compose
+#print axioms SiliconIR.Verify.Cover.chunkChain_unsat
+#print axioms SiliconIR.Verify.Count.countTrue_and_disjoint
+#print axioms SiliconIR.Verify.Count.countTrue_decOr
+#print axioms SiliconIR.Verify.Count.ddnnfCount_sound
+#print axioms SiliconIR.Verify.Count.cnf_model_count_sound

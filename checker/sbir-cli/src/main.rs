@@ -376,7 +376,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  sbir-cli verify <file.sbir | file.zfc | file.ndjson | -> [--view <file.sbview>]\n  sbir-cli --arena [--enable-str-lit] < input\n  sbir-cli compress <in.ndjson> [--roots r1,r2] [--out-dir <dir>] [--out-ndjson <p>] [--out-bin <p>] [--emit-lean <p.lean>] [--base-import <Mod>] [--json-out <p>] [--md-out <p>] [--tamper-dir <dir>]\n  sbir-cli decode <in.zfc> <out.ndjson>\n  sbir-cli emit-lean <in.ndjson|in.zfc> <out.lean> [--roots r1,r2] [--base-import <Mod>]\n  sbir-cli emit-fixtures <out-dir>"
+            "Usage:\n  sbir-cli verify <file.sbir | file.zfc | file.ndjson | -> [--view <file.sbview>]\n  sbir-cli --arena [--enable-str-lit] < input\n  sbir-cli verify-lrat <formula.cnf> <proof.lrat> [--chunk-lines <N>]\n  sbir-cli verify-lrat-chunk --mode <start|mid|finish> [--cnf <formula.cnf>] [--in-snap <file>] [--out-snap <file>] <chunk.lrat>\n  sbir-cli verify-cubes <base.cnf> <cubes.txt> <cover.lrat> <leaf_dir>\n  sbir-cli verify-count <formula.cnf> <ddnnf_or_cpog> [--fwd-lrat <file>] [--rev-lrat <file>]\n  sbir-cli compress <in.ndjson> [--roots r1,r2] [--out-dir <dir>] [--out-ndjson <p>] [--out-bin <p>] [--emit-lean <p.lean>] [--base-import <Mod>] [--json-out <p>] [--md-out <p>] [--tamper-dir <dir>]\n  sbir-cli decode <in.zfc> <out.ndjson>\n  sbir-cli emit-lean <in.ndjson|in.zfc> <out.lean> [--roots r1,r2] [--base-import <Mod>]\n  sbir-cli emit-fixtures <out-dir>"
         );
         process::exit(2);
     }
@@ -490,16 +490,26 @@ fn main() {
             let cnf_path = match args.get(2) {
                 Some(p) => p,
                 None => {
-                    eprintln!("Usage: sbir-cli verify-lrat <formula.cnf> <proof.lrat>");
+                    eprintln!("Usage: sbir-cli verify-lrat <formula.cnf> <proof.lrat> [--chunk-lines <N>]");
                     process::exit(2);
                 }
             };
             let lrat_path = match args.get(3) {
                 Some(p) => p,
                 None => {
-                    eprintln!("Usage: sbir-cli verify-lrat <formula.cnf> <proof.lrat>");
+                    eprintln!("Usage: sbir-cli verify-lrat <formula.cnf> <proof.lrat> [--chunk-lines <N>]");
                     process::exit(2);
                 }
+            };
+            let chunk_lines: Option<usize> = match cli_flag_val(&args, "--chunk-lines") {
+                Some(val) => match val.parse::<usize>() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => {
+                        eprintln!("invalid --chunk-lines value: {}", val);
+                        process::exit(2);
+                    }
+                },
+                None => None,
             };
             let cnf_bytes = match fs::read(cnf_path) {
                 Ok(b) => b,
@@ -515,7 +525,11 @@ fn main() {
                     process::exit(1);
                 }
             };
-            match lrat::verify_lrat(&cnf_bytes, &lrat_bytes) {
+            let verdict = match chunk_lines {
+                Some(n) => lrat::verify_lrat_chunked(&cnf_bytes, &lrat_bytes, n),
+                None => lrat::verify_lrat(&cnf_bytes, &lrat_bytes),
+            };
+            match verdict {
                 lrat::LratVerdict::Accept(r) => {
                     println!(
                         "{{\"status\":\"ACCEPT\",\"exit_code\":0,\"formula_clauses\":{},\"clauses_added\":{},\"deletions_applied\":{},\"rat_steps\":{},\"empty_clause_id\":{},\"cnf_sha256\":\"{}\",\"lrat_sha256\":\"{}\"}}",
@@ -530,6 +544,290 @@ fn main() {
                     process::exit(0);
                 }
                 lrat::LratVerdict::Reject { line, reason } => {
+                    println!(
+                        "{{\"status\":\"REJECT\",\"exit_code\":1,\"line\":{},\"reason\":\"{}\"}}",
+                        line,
+                        reason.replace('"', "\\\"")
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "verify-lrat-chunk" => {
+            let mode_str = match cli_flag_val(&args, "--mode") {
+                Some(m) => m,
+                None => {
+                    eprintln!("Usage: sbir-cli verify-lrat-chunk --mode <start|mid|finish> [--cnf <formula.cnf>] [--in-snap <file>] [--out-snap <file>] <chunk.lrat>");
+                    process::exit(2);
+                }
+            };
+            let mode = match mode_str.as_str() {
+                "start" => lrat::ChunkMode::Start,
+                "mid" => lrat::ChunkMode::Mid,
+                "finish" => lrat::ChunkMode::Finish,
+                other => {
+                    eprintln!("invalid --mode '{}' (expected start|mid|finish)", other);
+                    process::exit(2);
+                }
+            };
+            let cnf_path = cli_flag_val(&args, "--cnf");
+            let in_snap_path = cli_flag_val(&args, "--in-snap");
+            let out_snap_path = cli_flag_val(&args, "--out-snap");
+            // Find positional chunk path (skipping flags and their values).
+            let mut chunk_path: Option<&str> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" | "--cnf" | "--in-snap" | "--out-snap" => i += 2,
+                    a if a.starts_with("--") => {
+                        eprintln!("unknown flag: {}", a);
+                        process::exit(2);
+                    }
+                    a => {
+                        chunk_path = Some(a);
+                        i += 1;
+                    }
+                }
+            }
+            let chunk_path = match chunk_path {
+                Some(p) => p,
+                None => {
+                    eprintln!("missing <chunk.lrat> positional argument");
+                    process::exit(2);
+                }
+            };
+            let cnf_bytes = match cnf_path {
+                Some(p) => match fs::read(&p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("read CNF error ({}): {}", p, e);
+                        process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let in_snap_bytes = match in_snap_path {
+                Some(p) => match fs::read(&p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("read snapshot error ({}): {}", p, e);
+                        process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let chunk_bytes = match fs::read(chunk_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read LRAT chunk error ({}): {}", chunk_path, e);
+                    process::exit(1);
+                }
+            };
+            match lrat::verify_lrat_chunk(
+                mode,
+                cnf_bytes.as_deref(),
+                in_snap_bytes.as_deref(),
+                &chunk_bytes,
+            ) {
+                lrat::ChunkVerdict::Snapshot(snap) => {
+                    if let Some(out_p) = out_snap_path {
+                        if let Err(e) = fs::write(&out_p, snap.to_bytes()) {
+                            eprintln!("write snapshot error ({}): {}", out_p, e);
+                            process::exit(1);
+                        }
+                    }
+                    println!(
+                        "{{\"status\":\"SNAPSHOT\",\"exit_code\":0,\"chunk_index\":{},\"live_clauses\":{},\"clauses_added\":{},\"deletions_applied\":{},\"compactions\":{},\"state_sha256\":\"{}\"}}",
+                        snap.chunk_index,
+                        snap.live_clauses.len(),
+                        snap.clauses_added,
+                        snap.deletions_applied,
+                        snap.compactions,
+                        hex32(&snap.state_sha256),
+                    );
+                    process::exit(0);
+                }
+                lrat::ChunkVerdict::Accept(r) => {
+                    println!(
+                        "{{\"status\":\"ACCEPT\",\"exit_code\":0,\"formula_clauses\":{},\"clauses_added\":{},\"deletions_applied\":{},\"rat_steps\":{},\"empty_clause_id\":{},\"cnf_sha256\":\"{}\",\"lrat_sha256\":\"{}\"}}",
+                        r.formula_clauses,
+                        r.clauses_added,
+                        r.deletions_applied,
+                        r.rat_steps,
+                        r.empty_clause_id,
+                        hex32(&r.cnf_sha256),
+                        hex32(&r.lrat_sha256),
+                    );
+                    process::exit(0);
+                }
+                lrat::ChunkVerdict::Reject { line, reason } => {
+                    println!(
+                        "{{\"status\":\"REJECT\",\"exit_code\":1,\"line\":{},\"reason\":\"{}\"}}",
+                        line,
+                        reason.replace('"', "\\\"")
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "verify-cubes" => {
+            let (base_cnf_path, cubes_path, cover_lrat_path, leaf_dir) =
+                match (args.get(2), args.get(3), args.get(4), args.get(5)) {
+                    (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+                    _ => {
+                        eprintln!(
+                            "Usage: sbir-cli verify-cubes <base.cnf> <cubes.txt> <cover.lrat> <leaf_dir>"
+                        );
+                        process::exit(2);
+                    }
+                };
+            let base_cnf_bytes = match fs::read(base_cnf_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read base CNF error ({}): {}", base_cnf_path, e);
+                    process::exit(1);
+                }
+            };
+            let cubes_bytes = match fs::read(cubes_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read cubes error ({}): {}", cubes_path, e);
+                    process::exit(1);
+                }
+            };
+            let cover_lrat_bytes = match fs::read(cover_lrat_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read cover LRAT error ({}): {}", cover_lrat_path, e);
+                    process::exit(1);
+                }
+            };
+            let cubes_text = match std::str::from_utf8(&cubes_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!("cubes file is not valid UTF-8");
+                    process::exit(1);
+                }
+            };
+            let cubes = match lrat::parse_cubes(cubes_text) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!(
+                        "{{\"status\":\"REJECT\",\"exit_code\":1,\"stage\":\"cubes\",\"reason\":\"{}\"}}",
+                        e.replace('"', "\\\"")
+                    );
+                    process::exit(1);
+                }
+            };
+            let mut leaf_lrats: Vec<Vec<u8>> = Vec::with_capacity(cubes.len());
+            for idx in 1..=cubes.len() {
+                let primary = Path::new(leaf_dir).join(format!("leaf_{}.lrat", idx));
+                let fallback = Path::new(leaf_dir).join(format!("{}.lrat", idx));
+                let chosen = if primary.exists() { primary } else { fallback };
+                match fs::read(&chosen) {
+                    Ok(b) => leaf_lrats.push(b),
+                    Err(e) => {
+                        println!(
+                            "{{\"status\":\"REJECT\",\"exit_code\":1,\"stage\":\"leaf_{}\",\"reason\":\"missing leaf proof {}: {}\"}}",
+                            idx,
+                            chosen.display(),
+                            e.to_string().replace('"', "\\\"")
+                        );
+                        process::exit(1);
+                    }
+                }
+            }
+            match lrat::verify_cubes(&base_cnf_bytes, &cubes_bytes, &cover_lrat_bytes, &leaf_lrats)
+            {
+                lrat::CubesVerdict::Accept(r) => {
+                    println!(
+                        "{{\"status\":\"ACCEPT\",\"exit_code\":0,\"base_clauses\":{},\"cubes_checked\":{},\"cover_empty_clause_id\":{},\"base_cnf_sha256\":\"{}\",\"cubes_sha256\":\"{}\",\"cover_lrat_sha256\":\"{}\"}}",
+                        r.base_clauses,
+                        r.cubes_checked,
+                        r.cover_empty_clause_id,
+                        hex32(&r.base_cnf_sha256),
+                        hex32(&r.cubes_sha256),
+                        hex32(&r.cover_lrat_sha256),
+                    );
+                    process::exit(0);
+                }
+                lrat::CubesVerdict::Reject { stage, reason } => {
+                    println!(
+                        "{{\"status\":\"REJECT\",\"exit_code\":1,\"stage\":\"{}\",\"reason\":\"{}\"}}",
+                        stage.replace('"', "\\\""),
+                        reason.replace('"', "\\\"")
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "verify-count" => {
+            let (cnf_path, dag_path) = match (args.get(2), args.get(3)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => {
+                    eprintln!(
+                        "Usage: sbir-cli verify-count <formula.cnf> <ddnnf_or_cpog> [--fwd-lrat <file>] [--rev-lrat <file>]"
+                    );
+                    process::exit(2);
+                }
+            };
+            let fwd_path = cli_flag_val(&args, "--fwd-lrat");
+            let rev_path = cli_flag_val(&args, "--rev-lrat");
+            let cnf_bytes = match fs::read(cnf_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read CNF error ({}): {}", cnf_path, e);
+                    process::exit(1);
+                }
+            };
+            let dag_bytes = match fs::read(dag_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("read DAG error ({}): {}", dag_path, e);
+                    process::exit(1);
+                }
+            };
+            let fwd_bytes = match fwd_path {
+                Some(p) => match fs::read(&p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("read fwd LRAT error ({}): {}", p, e);
+                        process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            let rev_bytes = match rev_path {
+                Some(p) => match fs::read(&p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("read rev LRAT error ({}): {}", p, e);
+                        process::exit(1);
+                    }
+                },
+                None => None,
+            };
+            match lrat::verify_count(
+                &cnf_bytes,
+                &dag_bytes,
+                fwd_bytes.as_deref(),
+                rev_bytes.as_deref(),
+            ) {
+                lrat::CountVerdict::Accept(r) => {
+                    println!(
+                        "{{\"status\":\"ACCEPT\",\"exit_code\":0,\"num_vars\":{},\"formula_clauses\":{},\"dag_nodes\":{},\"root_id\":{},\"model_count\":\"{}\",\"equiv_method\":\"{}\",\"cnf_sha256\":\"{}\",\"dag_sha256\":\"{}\"}}",
+                        r.num_vars,
+                        r.formula_clauses,
+                        r.dag_nodes,
+                        r.root_id,
+                        r.model_count,
+                        r.equiv_method,
+                        hex32(&r.cnf_sha256),
+                        hex32(&r.dag_sha256),
+                    );
+                    process::exit(0);
+                }
+                lrat::CountVerdict::Reject { line, reason } => {
                     println!(
                         "{{\"status\":\"REJECT\",\"exit_code\":1,\"line\":{},\"reason\":\"{}\"}}",
                         line,

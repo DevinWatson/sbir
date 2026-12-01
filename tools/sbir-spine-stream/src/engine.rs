@@ -20,21 +20,35 @@ pub struct Stats {
     pub rewrites: [u64; 4],
     pub out: [u64; 4],
     pub refs: u64,
+    pub compactions: u64,
+    pub reclaimed_nodes: u64,
 }
-pub struct Maps([Table<1>; 3]);
+pub struct Maps {
+    tables: [Table<1>; 3],
+    keys: [Table<1>; 3],
+    counts: [u32; 3],
+}
 impl Maps {
     pub fn new(p: &Path, b: usize, s: &str) -> R<Self> {
-        Ok(Self([
-            Table::new(p, &format!("{s}n"), b)?,
-            Table::new(p, &format!("{s}l"), b)?,
-            Table::new(p, &format!("{s}e"), b)?,
-        ]))
+        Ok(Self {
+            tables: [
+                Table::new(p, &format!("{s}n"), b)?,
+                Table::new(p, &format!("{s}l"), b)?,
+                Table::new(p, &format!("{s}e"), b)?,
+            ],
+            keys: [
+                Table::new(p, &format!("{s}nk"), b)?,
+                Table::new(p, &format!("{s}lk"), b)?,
+                Table::new(p, &format!("{s}ek"), b)?,
+            ],
+            counts: [0; 3],
+        })
     }
     fn get(&mut self, f: usize, id: u32) -> R<u32> {
         if id == 0 && f != 2 {
             return Ok(0);
         }
-        let [v] = self.0[f].get(id)?;
+        let [v] = self.tables[f].get(id)?;
         if v == 0 {
             Err(bad(format!("undefined namespace {f} ID {id}")))
         } else {
@@ -42,10 +56,40 @@ impl Maps {
         }
     }
     fn set(&mut self, f: usize, id: u32, v: u32) -> R<()> {
-        if (id == 0 && f != 2) || self.0[f].get(id)?[0] != 0 {
+        if (id == 0 && f != 2) || self.tables[f].get(id)?[0] != 0 {
             return Err(bad(format!("duplicate or reserved ID {id}")));
         }
-        self.0[f].set(id, [v])
+        let idx = self.counts[f];
+        self.counts[f] = idx
+            .checked_add(1)
+            .ok_or_else(|| bad("input ID map overflow"))?;
+        self.keys[f].set(idx, [id])?;
+        self.tables[f].set(id, [v])
+    }
+    fn for_each_value(&mut self, mut visit: impl FnMut(u32) -> R<()>) -> R<()> {
+        for f in 0..3 {
+            for idx in 0..self.counts[f] {
+                let [id] = self.keys[f].get(idx)?;
+                let [v] = self.tables[f].get(id)?;
+                if v != 0 {
+                    visit(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn remap_values(&mut self, mut remap: impl FnMut(u32) -> R<u32>) -> R<()> {
+        for f in 0..3 {
+            for idx in 0..self.counts[f] {
+                let [id] = self.keys[f].get(idx)?;
+                let [v] = self.tables[f].get(id)?;
+                if v != 0 {
+                    let nv = remap(v)?;
+                    self.tables[f].set(id, [nv])?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 struct Window {
@@ -638,6 +682,150 @@ impl Engine {
             self.trace(id, 0)?;
         }
         Ok(())
+    }
+    /// Chunk-boundary dead-node compaction pass: marks all nodes reachable from
+    /// active input-ID maps, names, and non-aliased/pinned declarations, then
+    /// compacts `nodes`, `signatures`, `symbols`, and all index references into
+    /// a dense, order-preserving `1..new_next` table so output is byte-identical.
+    pub fn compact_boundary(&mut self, m: &mut Maps) -> R<u32> {
+        let old_next = self.next;
+        if old_next <= 1 {
+            self.stats.compactions += 1;
+            return Ok(0);
+        }
+        for id in 1..old_next {
+            self.live.set(id, [0])?;
+        }
+        for id in 1..old_next {
+            let n = self.nodes.get(id)?;
+            if matches!(n[0], NS | NN) {
+                self.enqueue(id, u32::MAX)?;
+            } else if n[0] == DECL {
+                let s = self.symbols.get(n[1])?;
+                if s[1] == 0 || (s[2] & 1) != 0 {
+                    self.enqueue(id, u32::MAX)?;
+                }
+            }
+        }
+        m.for_each_value(|v| self.enqueue(v, u32::MAX))?;
+
+        for id in (1..old_next).rev() {
+            if self.live.get(id)?[0] != 0 {
+                self.trace(id, id)?;
+            }
+        }
+        while let Some([id, _]) = self.stack.pop()? {
+            self.trace(id, 0)?;
+        }
+
+        let mut new_next = 1u32;
+        for id in 1..old_next {
+            if self.live.get(id)?[0] != 0 {
+                self.outid.set(id, [new_next])?;
+                new_next += 1;
+            } else {
+                self.outid.set(id, [0])?;
+            }
+        }
+
+        if new_next == old_next {
+            for id in 1..old_next {
+                self.live.set(id, [0])?;
+                self.outid.set(id, [0])?;
+            }
+            self.stats.compactions += 1;
+            return Ok(0);
+        }
+
+        let remap_id = |outid: &mut Table<1>, id: u32| -> R<u32> {
+            if id == 0 {
+                Ok(0)
+            } else {
+                Ok(outid.get(id)?[0])
+            }
+        };
+
+        self.window.slots.fill(([0; 4], 0));
+        for old_id in 1..old_next {
+            let [new_id] = self.outid.get(old_id)?;
+            if new_id == 0 {
+                continue;
+            }
+            let mut n = self.nodes.get(old_id)?;
+            let k = n[0];
+            if k == DECL {
+                n[1] = remap_id(&mut self.outid, n[1])?;
+                let mut j = self.decl_json(n)?;
+                refs(&mut j, &mut |_, _, r| remap_id(&mut self.outid, r))?;
+                let mut body = String::new();
+                j.render(&mut body);
+                let (lo, hi) = self.blob.put(body.as_bytes())?;
+                n[2] = lo;
+                n[3] = hi;
+            } else {
+                for i in 1..=arity(k) {
+                    n[i] = remap_id(&mut self.outid, n[i])?;
+                }
+            }
+            self.nodes.set(new_id, n)?;
+
+            let sig = self.signatures.get(old_id)?;
+            if sig[0] == u32::MAX {
+                self.signatures.set(new_id, sig)?;
+            } else {
+                self.signatures.set(new_id, [0; 9])?;
+            }
+
+            if matches!(k, NS | NN) {
+                let mut s = self.symbols.get(old_id)?;
+                s[0] = remap_id(&mut self.outid, s[0])?;
+                s[1] = remap_id(&mut self.outid, s[1])?;
+                self.symbols.set(new_id, s)?;
+            } else {
+                self.symbols.set(new_id, [0; 4])?;
+            }
+
+            if !matches!(k, NS | NN | NAT | STR | DECL) {
+                let slot = self.window.slot(n);
+                self.window.slots[slot] = (n, new_id);
+            }
+        }
+
+        for id in new_next..old_next {
+            self.nodes.set(id, [0; 4])?;
+            self.signatures.set(id, [0; 9])?;
+            self.symbols.set(id, [0; 4])?;
+        }
+
+        {
+            let outid = &mut self.outid;
+            self.names.remap_values(&mut |id| remap_id(outid, id))?;
+            self.decls.remap_values(&mut |id| remap_id(outid, id))?;
+            m.remap_values(|id| remap_id(outid, id))?;
+            for v in &mut self.special {
+                *v = remap_id(outid, *v)?;
+            }
+            for v in &mut self.basis {
+                *v = remap_id(outid, *v)?;
+            }
+            for v in &mut self.pin_ops {
+                *v = remap_id(outid, *v)?;
+            }
+            for (v, _) in &mut self.pin_names {
+                *v = remap_id(outid, *v)?;
+            }
+        }
+
+        for id in 1..old_next {
+            self.live.set(id, [0])?;
+            self.outid.set(id, [0])?;
+        }
+
+        let reclaimed = old_next - new_next;
+        self.next = new_next;
+        self.stats.compactions += 1;
+        self.stats.reclaimed_nodes += u64::from(reclaimed);
+        Ok(reclaimed)
     }
     pub fn emit(
         &mut self,

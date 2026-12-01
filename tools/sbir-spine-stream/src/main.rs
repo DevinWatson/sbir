@@ -19,7 +19,7 @@ type R<T> = io::Result<T>;
 fn bad(s: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.to_string())
 }
-const HELP:&str="sbir-spine-stream INPUT [-o FILE] [--emit-sbirpack FILE] [--roots FILE] [--challenge FILE] [--mem-budget-mb 4096] [--temp-dir DIR]\nsbir-spine-stream INPUT --scan-lines N [--mem-budget-mb MB]\nsbir-spine-stream --unpack PACK [-o FILE]\nUse - for standard input/output. Root files contain one dotted declaration name per line. Outputs must be new files.";
+const HELP:&str="sbir-spine-stream INPUT [-o FILE] [--emit-sbirpack FILE] [--roots FILE] [--challenge FILE] [--compact-every N] [--mem-budget-mb 4096] [--temp-dir DIR]\nsbir-spine-stream INPUT --scan-lines N [--compact-every N] [--mem-budget-mb MB]\nsbir-spine-stream --unpack PACK [-o FILE]\nUse - for standard input/output. Root files contain one dotted declaration name per line. Outputs must be new files.";
 struct Options {
     input: String,
     output: String,
@@ -28,6 +28,7 @@ struct Options {
     roots: Option<String>,
     challenge: Option<String>,
     prefix: Option<u64>,
+    compact_every: u64,
     mb: usize,
     temp: PathBuf,
 }
@@ -42,6 +43,7 @@ impl Options {
             roots: None,
             challenge: None,
             prefix: None,
+            compact_every: 0,
             mb: 4096,
             temp: env::temp_dir(),
         };
@@ -60,6 +62,7 @@ impl Options {
                 "--roots" => opt.roots = Some(val()?),
                 "--challenge" => opt.challenge = Some(val()?),
                 "--scan-lines" => opt.prefix = Some(val()?.parse().map_err(bad)?),
+                "--compact-every" => opt.compact_every = val()?.parse().map_err(bad)?,
                 "--emit-sbirpack" => opt.archive = Some(val()?.into()),
                 "--temp-dir" => opt.temp = val()?.into(),
                 "--mem-budget-mb" => opt.mb = val()?.parse().map_err(bad)?,
@@ -210,6 +213,9 @@ fn scan(e: &mut Engine, m: &mut Maps, s: &str, o: &Options, pins: bool) -> R<()>
         if !pins {
             e.stats.lines += 1;
             e.stats.bytes += n as u64;
+            if o.compact_every != 0 && lines % o.compact_every == 0 {
+                e.compact_boundary(m)?;
+            }
             if lines % 1_000_000 == 0 {
                 eprintln!("scan_lines={lines}")
             }
@@ -334,7 +340,7 @@ fn run() -> R<()> {
         }
     }
     let s = &e.stats;
-    eprintln!("{{\"lines\":{},\"input_bytes\":{},\"decls_before\":{},\"exprs_before\":{},\"names_before\":{},\"levels_before\":{},\"decls_after\":{},\"exprs_after\":{},\"names_after\":{},\"levels_after\":{},\"constant_refs\":{},\"merged_thms\":{},\"merged_defs\":{},\"eq_symm\":{},\"eq_trans\":{},\"beta\":{},\"zeta\":{},\"engine_ms\":{}}}",s.lines,s.bytes,s.decls,s.exprs,s.names,s.levels,s.out[3],s.out[2],s.out[0],s.out[1],s.refs,s.merged[0],s.merged[1],s.rewrites[0],s.rewrites[1],s.rewrites[2],s.rewrites[3],t.elapsed().as_millis());
+    eprintln!("{{\"lines\":{},\"input_bytes\":{},\"decls_before\":{},\"exprs_before\":{},\"names_before\":{},\"levels_before\":{},\"decls_after\":{},\"exprs_after\":{},\"names_after\":{},\"levels_after\":{},\"constant_refs\":{},\"merged_thms\":{},\"merged_defs\":{},\"eq_symm\":{},\"eq_trans\":{},\"beta\":{},\"zeta\":{},\"engine_ms\":{},\"compactions\":{},\"reclaimed_nodes\":{}}}",s.lines,s.bytes,s.decls,s.exprs,s.names,s.levels,s.out[3],s.out[2],s.out[0],s.out[1],s.refs,s.merged[0],s.merged[1],s.rewrites[0],s.rewrites[1],s.rewrites[2],s.rewrites[3],t.elapsed().as_millis(),s.compactions,s.reclaimed_nodes);
     Ok(())
 }
 fn main() {

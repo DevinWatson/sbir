@@ -237,3 +237,50 @@ fn native_nat_op_keeps_implicit_checker_name() {
     assert!(text.contains("instOfNatNat"));
     assert!(!text.contains("alias"));
 }
+
+#[test]
+fn chunk_boundary_compaction_is_byte_identical_and_reclaims_dead_nodes() {
+    let d1 = Dir::new();
+    let d2 = Dir::new();
+    fs::write(d1.0.join("roots"), "target\n").unwrap();
+    fs::write(d2.0.join("roots"), "target\n").unwrap();
+
+    // Baseline without boundary compaction
+    let base = ok(run(
+        &d1.0,
+        &["-", "--roots", "roots", "--emit-sbirpack", "out.pack"],
+        T,
+    ));
+    // With aggressive chunk-boundary compaction every 4 lines
+    let comp = ok(run(
+        &d2.0,
+        &[
+            "-",
+            "--roots",
+            "roots",
+            "--compact-every",
+            "4",
+            "--emit-sbirpack",
+            "out.pack",
+        ],
+        T,
+    ));
+
+    // Output NDJSON and binary .sbirpack must be byte-for-byte identical!
+    assert_eq!(base.stdout, comp.stdout);
+    assert_eq!(
+        fs::read(d1.0.join("out.pack")).unwrap(),
+        fs::read(d2.0.join("out.pack")).unwrap()
+    );
+
+    // Compaction must have run and reclaimed dead scope/aliased nodes.
+    let log = String::from_utf8(comp.stderr).unwrap();
+    assert!(
+        log.contains("\"compactions\":3"),
+        "expected 3 compactions on 15-line input with --compact-every 4, got: {log}"
+    );
+    assert!(
+        !log.contains("\"reclaimed_nodes\":0"),
+        "expected reclaimed_nodes > 0 after boundary compaction, got: {log}"
+    );
+}

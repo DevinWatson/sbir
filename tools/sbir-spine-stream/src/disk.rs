@@ -210,6 +210,16 @@ impl Index {
         self.entries.set(self.n, e)?;
         self.heads.set(bucket, [self.n])
     }
+    pub fn remap_values(&mut self, f: &mut impl FnMut(u32) -> R<u32>) -> R<()> {
+        for i in 1..=self.n {
+            let mut e = self.entries.get(i)?;
+            if e[8] != 0 {
+                e[8] = f(e[8])?;
+                self.entries.set(i, e)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
